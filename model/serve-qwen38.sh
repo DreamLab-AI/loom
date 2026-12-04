@@ -73,6 +73,16 @@ REASONING_FORMAT="${REASONING_FORMAT:-}"
 # the reference GGUF (chat-template.jinja beside the weights).
 CHAT_TEMPLATE_FILE="${CHAT_TEMPLATE_FILE:-}"
 
+# LoRA adapter applied over MAIN at load (empty = none). An adapter is only valid on
+# the base weights it was trained against: the pi adapter targets base Qwen3.8-27B and
+# must not be stacked on a finetune (Hemmingway, Heretic). Scale is 1.0; change it at
+# runtime with POST /lora-adapters [{"id":0,"scale":S}] (no reload).
+LORA_GGUF="${LORA_GGUF:-}"
+# Server-default thinking: 1 = on at REASONING_EFFORT, 0 = off (enable_thinking:false,
+# for adapters trained without thinking). Either way it is only the default: a request
+# carrying its own chat_template_kwargs overrides it.
+THINKING="${THINKING:-1}"
+
 VISION="${VISION:-1}"
 LLAMA_SERVER="${LLAMA_SERVER:-/usr/local/bin/llama-server}"
 
@@ -80,6 +90,11 @@ LLAMA_SERVER="${LLAMA_SERVER:-/usr/local/bin/llama-server}"
 [[ -f "$MAIN" ]] || { echo "Error: model GGUF not found: $MAIN (is the models volume mounted?)" >&2; exit 1; }
 [[ "$VISION" == "0" || "$VISION" == "1" ]] || { echo "Error: VISION must be 0 or 1" >&2; exit 1; }
 [[ "$SPEC" == "mtp" || "$SPEC" == "dflash" || "$SPEC" == "off" ]] || { echo "Error: SPEC must be mtp, dflash or off" >&2; exit 1; }
+[[ "$THINKING" == "0" || "$THINKING" == "1" ]] || { echo "Error: THINKING must be 0 or 1" >&2; exit 1; }
+if [[ -n "$LORA_GGUF" && ! -f "$LORA_GGUF" ]]; then
+    echo "Error: LoRA adapter not found: $LORA_GGUF" >&2
+    exit 1
+fi
 if [[ "$VISION" == "1" && ! -f "$MMPROJ" ]]; then
     echo "Error: vision requested but projector not found: $MMPROJ" >&2
     exit 1
@@ -99,7 +114,10 @@ ARGS=(
     --temp "$TEMP" --top-p "$TOP_P" --top-k "$TOP_K" --min-p "$MIN_P"
     --reasoning-budget "$REASONING_BUDGET"
 )
-if [[ -n "$REASONING_EFFORT" && "$REASONING_EFFORT" != "default" ]]; then
+# One --chat-template-kwargs only: a second occurrence replaces the first.
+if [[ "$THINKING" == "0" ]]; then
+    ARGS+=(--chat-template-kwargs '{"enable_thinking":false}')
+elif [[ -n "$REASONING_EFFORT" && "$REASONING_EFFORT" != "default" ]]; then
     ARGS+=(--chat-template-kwargs "{\"reasoning_effort\":\"$REASONING_EFFORT\"}")
 fi
 if [[ -n "$REASONING_FORMAT" ]]; then
@@ -129,8 +147,11 @@ fi
 if [[ "$VISION" == "1" && -f "$MMPROJ" ]]; then
     ARGS+=(--mmproj "$MMPROJ")
 fi
+if [[ -n "$LORA_GGUF" ]]; then
+    ARGS+=(--lora "$LORA_GGUF")
+fi
 
 echo "Qwen3.8-27B — llama.cpp in Loom"
-echo "  API: http://${HOST_ADDR}:${PORT}/v1 | ctx ${CTX_SIZE} | KV ${KV_TYPE} | spec ${SPEC} | vision ${VISION}"
+echo "  API: http://${HOST_ADDR}:${PORT}/v1 | ctx ${CTX_SIZE} | KV ${KV_TYPE} | spec ${SPEC} | vision ${VISION} | lora ${LORA_GGUF:-none} | thinking ${THINKING}"
 
 exec "$LLAMA_SERVER" "${ARGS[@]}"

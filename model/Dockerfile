@@ -1,7 +1,10 @@
 # Loom model engine — llama.cpp llama-server, CUDA build for the host's 2x Quadro RTX 6000
 # (Turing sm_75 — CMAKE_CUDA_ARCHITECTURES=75, NOT 89/Ada). Serves Qwen3.8-27B on :8085.
 #
-# Pinned to llama.cpp release b11982 (8a199ad, 2026-10-29). Over the previous pin
+# Current pin: llama.cpp v1.0.0 (2026-11-13), including Ripple/ricursive support.
+# Rollback image: loom-model:b11982. CUDA architecture remains Turing sm_75.
+#
+# Previous qualification: b11982 (8a199ad, 2026-10-29). Over the previous pin
 # (cc83d7b, 2026-08-29): GDN chunked/state-column CUDA kernels for qwen35 (#29353,
 # #30087), CUDA graphs for the MTP draft (#28549), MTP/DFlash image-turn fixes
 # (#30257, #28715, #28587), and Turing-relevant FlashAttention race fixes (#30103,
@@ -11,7 +14,7 @@
 # Rollback image: loom-model:local (cc83d7b).
 # NOTE: vision + draft-dflash was flaky at cc83d7b; the fixes above are not re-tested
 # with DFlash here, so keep SPEC=dflash on text-only profiles (VISION=0).
-# CUDA 13.3 matches the host toolkit (driver 610.43.03).
+# CUDA 13.3 is the pinned container toolchain; the host toolkit is not used.
 ARG CUDA_VERSION=13.3.0
 
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS build
@@ -19,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         git cmake ninja-build build-essential curl ca-certificates libcurl4-openssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
-ARG LLAMA_COMMIT=8a199ad31a7eb27d5a46a6b08026176d82bc9894
+ARG LLAMA_COMMIT=b1b770d90d94cad9e9ea5b993bdbc383a522fb28
 RUN git init /src && cd /src \
     && git remote add origin https://github.com/ggml-org/llama.cpp \
     && git fetch --depth 1 origin ${LLAMA_COMMIT} \

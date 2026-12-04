@@ -1,3 +1,4 @@
+# llama.cpp runtime upgraded to v1.0.0 on 2026-11-14; model settings retained.
 # HP's shared model: text, tools and image input through the Loom facade.
 # Deployed 2026-10-29: HemmingwayAI/Hemmingway-1.5 (a Qwen3.8-27B finetune) at
 # Q8_0, MTP speculative decoding (n=3), full 262K context, layer-split over both
@@ -12,7 +13,7 @@
 name: loom-model
 services:
   model:
-    image: loom-model:b11982  # llama.cpp b11982; rollback: loom-model:local (cc83d7b)
+    image: loom-model:llamacpp-v1.0.0  # rollback: loom-model:b11982
     container_name: loom-model
     entrypoint: [bash, /usr/local/bin/serve-qwen38.sh]
     network_mode: host
