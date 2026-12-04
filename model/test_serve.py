@@ -22,7 +22,7 @@ class ServingContract(unittest.TestCase):
                        CHAT_TEMPLATE_FILE=str(root / 'template.jinja'), VISION=vision, SPEC=spec)
             if lora is not None:
                 env['LORA_GGUF'] = str(root / lora)
-            env.update(extra or {})
+            env.update({k: v.replace('__ROOT__', str(root)) for k, v in (extra or {}).items()})
             r = subprocess.run(['bash', str(Path(__file__).with_name('serve-qwen38.sh'))],
                                env=env, text=True, capture_output=True)
             # Temp paths differ per run: normalise so argv can be compared exactly.
@@ -90,6 +90,24 @@ class ServingContract(unittest.TestCase):
         r = self.run_profile(spec='dflash')
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('SPEC=dflash with VISION=1', r.stderr)
+
+    def test_sidecar_mtp_head_and_tensor_overrides(self):
+        """Qwen4: MTP head as a -md sidecar, n-gram table kept in system RAM, extra shard."""
+        r = self.run_profile(spec='mtp', extra={
+            'MTP_GGUF': '__ROOT__/draft.gguf', 'OVERRIDE_TENSOR': 'per_layer_token_embd=CPU',
+            'PLE_GGUF': '__ROOT__/model.gguf', 'REASONING_EFFORT': 'default'})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        args = self.argv(r)
+        self.assertEqual(args[args.index('-md') + 1], '<root>/draft.gguf')
+        self.assertEqual(args[args.index('-ot') + 1], 'per_layer_token_embd=CPU')
+        self.assertEqual(args[args.index('--ple') + 1], '<root>/model.gguf')
+        self.assertIn('draft-mtp', args)
+        self.assertNotIn('--chat-template-kwargs', args)
+
+    def test_missing_mtp_head_fails_before_startup(self):
+        r = self.run_profile(spec='mtp', extra={'MTP_GGUF': '/nonexistent/mtp.gguf'})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('MTP head GGUF not found', r.stderr)
 
     def test_text_profile_still_supports_dflash(self):
         r = self.run_profile(vision='0', spec='dflash', projector=False)

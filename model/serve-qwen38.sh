@@ -83,6 +83,16 @@ LORA_GGUF="${LORA_GGUF:-}"
 # carrying its own chat_template_kwargs overrides it.
 THINKING="${THINKING:-1}"
 
+# External MTP head for SPEC=mtp (empty = the head is embedded in MAIN). Qwen4 GGUFs
+# ship the 1-layer MTP head as a sidecar (mtp-*.gguf), loaded with -md.
+MTP_GGUF="${MTP_GGUF:-}"
+# Tensor placement overrides, passed as one -ot value (empty = none). Qwen4 keeps its
+# 20B per-layer n-gram table in system RAM with "per_layer_token_embd=CPU".
+OVERRIDE_TENSOR="${OVERRIDE_TENSOR:-}"
+# Extra GGUF shards (--ple/--shard), comma separated (empty = none): e.g. a Qwen4
+# n-gram table at another precision than the one bundled with the quant.
+PLE_GGUF="${PLE_GGUF:-}"
+
 VISION="${VISION:-1}"
 LLAMA_SERVER="${LLAMA_SERVER:-/usr/local/bin/llama-server}"
 
@@ -134,7 +144,17 @@ fi
 if [[ "$REASONING_PRESERVE" == "1" ]]; then
     ARGS+=(--reasoning-preserve)
 fi
+if [[ -n "$OVERRIDE_TENSOR" ]]; then
+    ARGS+=(-ot "$OVERRIDE_TENSOR")
+fi
+if [[ -n "$PLE_GGUF" ]]; then
+    ARGS+=(--ple "$PLE_GGUF")
+fi
 if [[ "$SPEC" == "mtp" ]]; then
+    if [[ -n "$MTP_GGUF" ]]; then
+        [[ -f "$MTP_GGUF" ]] || { echo "Error: MTP head GGUF not found: $MTP_GGUF" >&2; exit 1; }
+        ARGS+=(-md "$MTP_GGUF" -ngld 99)
+    fi
     ARGS+=(--spec-type draft-mtp --spec-draft-n-max "$DRAFT_N_MAX")
 elif [[ "$SPEC" == "dflash" ]]; then
     [[ -f "$DRAFT_GGUF" ]] || { echo "Error: DFlash2 draft GGUF not found: $DRAFT_GGUF" >&2; exit 1; }
@@ -151,7 +171,7 @@ if [[ -n "$LORA_GGUF" ]]; then
     ARGS+=(--lora "$LORA_GGUF")
 fi
 
-echo "Qwen3.8-27B — llama.cpp in Loom"
-echo "  API: http://${HOST_ADDR}:${PORT}/v1 | ctx ${CTX_SIZE} | KV ${KV_TYPE} | spec ${SPEC} | vision ${VISION} | lora ${LORA_GGUF:-none} | thinking ${THINKING}"
+echo "${ALIAS} — llama.cpp in Loom"
+echo "  API: http://${HOST_ADDR}:${PORT}/v1 | ctx ${CTX_SIZE} | KV ${KV_TYPE} | spec ${SPEC} | vision ${VISION} | lora ${LORA_GGUF:-none} | thinking ${THINKING} | mtp-head ${MTP_GGUF:-embedded} | ot ${OVERRIDE_TENSOR:-none}"
 
 exec "$LLAMA_SERVER" "${ARGS[@]}"
