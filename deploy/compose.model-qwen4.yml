@@ -1,3 +1,5 @@
+# NOTE 2026-12-05: weights deleted from the HP host to free SSD space (see
+# docs/research/evidence/qwen4-uncensored-fit-2026-12-05.md). Re-download before swapping in.
 # Override profile: Qwen/Qwen4-35B-A3B (Apache-2.0), served INSTEAD OF the default
 # model on the same port (:8085 raw, :8084 through the façade). Layer it over the
 # base file; do not run it alone:

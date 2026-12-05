@@ -1,3 +1,5 @@
+# NOTE 2026-12-05: weights deleted from the HP host to free SSD space (see
+# docs/research/evidence/qwen4-uncensored-fit-2026-12-05.md). Re-download before swapping in.
 # Override profile: Heretic abliterated Qwen3.8-27B Q8_0 (RVN-Q8_0.gguf), served
 # INSTEAD OF the default model on the same port (one Q8 model fills both GPUs).
 # Layer it over the base file; do not run it alone:

@@ -7,7 +7,7 @@
 # stock template, which raises on multiple system or developer messages. DFlash
 # stays off: the pinned server does not support it with image turns. No new LAN port.
 #
-# Rollback to Heretic Qwen3.8-27B: MAIN_GGUF=/models/qwen3.8-27B-heretic/RVN-Q8_0.gguf,
+# Rollback to Heretic Qwen3.8-27B (weights deleted from the HP host 2026-12-05): MAIN_GGUF=/models/qwen3.8-27B-heretic/RVN-Q8_0.gguf,
 # CHAT_TEMPLATE_FILE=/models/qwen3.8-27B-heretic/chat-template.jinja,
 # ALIAS=qwen3.8-27b-heretic-q8_0, SPEC=off; then `docker compose ... up -d --force-recreate model`.
 name: loom-model
@@ -21,9 +21,9 @@ services:
     gpus: all
     environment:
       MAIN_GGUF: /models/hemmingway-1.5/HemmingwayAI_Hemmingway-1.5-Q8_0.gguf
-      # Base Qwen3.8 projector: n_embd matches, but Hemmingway was published text-only,
+      # Base Qwen3.8 projector (copied beside the weights 2026-12-04): n_embd matches, but Hemmingway was published text-only,
       # so image input is smoke-tested (red-square probe), not qualified.
-      MMPROJ: /models/qwen3.8-27B/mmproj-BF16.gguf
+      MMPROJ: /models/hemmingway-1.5/mmproj-BF16.gguf
       CHAT_TEMPLATE_FILE: /models/hemmingway-1.5/chat-template.jinja
       ALIAS: hemmingway-1.5-q8_0
       CTX_SIZE: "262144"

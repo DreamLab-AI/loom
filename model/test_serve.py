@@ -109,6 +109,11 @@ class ServingContract(unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn('MTP head GGUF not found', r.stderr)
 
+    def test_extra_args_are_appended_last_and_word_split(self):
+        r = self.run_profile(extra={'EXTRA_ARGS': '-ts 1,1.2  -ub 1024'})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.argv(r)[-4:], ['-ts', '1,1.2', '-ub', '1024'])
+
     def test_text_profile_still_supports_dflash(self):
         r = self.run_profile(vision='0', spec='dflash', projector=False)
         self.assertEqual(r.returncode, 0, r.stderr)

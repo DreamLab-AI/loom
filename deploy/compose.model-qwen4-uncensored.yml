@@ -1,0 +1,77 @@
+# Override profile: OpenUncensored/Qwen4-35B-A3B-Uncensored (Apache-2.0), an abliterated
+# Qwen/Qwen4-35B-A3B, served INSTEAD OF the default
+# model on the same port (:8085 raw, :8084 through the façade). Layer it over the
+# base file; do not run it alone:
+#
+#   deploy/model-swap.sh qwen4-uncensored # swap in (idle check, health wait, smoke, rollback)
+#   deploy/model-swap.sh hemmingway    # swap back to the default
+#
+# Model: 35B MoE (3B active, 256 experts, 8 routed + 1 shared), 40 layers in a
+# 3x Gated DeltaNet : 1x Qwen Sparse Attention pattern, plus a 20B per-layer n-gram
+# table ("engram") and a 1-layer MTP head; native 1,048,576 context; image input.
+# Abliteration (per the model card): 78 residual-writer tensors on layers 8-33 edited;
+# the n-gram table, vision tower, MTP head and router are byte-identical to Qwen's.
+# Weights: OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF  Qwen4-35B-A3B-Uncensored-Q8_0.gguf,
+# mtp-...-Q8_0.gguf, mmproj-...-BF16.gguf, ...-imatrix.gguf  -> /models/qwen4-35B-A3B-uncensored
+# Quant: a local "smart" mix built from the Q8_0 (the largest published; BF16 is ~113 GB),
+# because the plain Q8_0 does not fit two 24 GB cards at 400K context with f16 KV:
+#   - routed experts (ffn_{gate,up,down}_exps) requantized Q8_0 -> Q6_K with the uploader's
+#     imatrix; everything else stays Q8_0, the BF16 tensors (hc_*, indexer, ssm_beta_alpha,
+#     ple_conv1d) stay BF16;
+#   - the sidecar MTP head (blk.40.*) embedded into the main file the way unsloth ships it
+#     (block_count 41, nextn_predict_layers 1). As a -md sidecar it brings a second copy of
+#     token_embd/output (1.1 GB) and its own compute buffers, and OOMs GPU 1.
+# Recipe: deploy/quant/qwen4-uncensored-smart-quant.sh. Evidence (speed, KLD, rejected
+# variants): docs/research/evidence/qwen4-uncensored-fit-2026-12-05.md
+# The 21.8 GB n-gram table stays in host RAM (OVERRIDE_TENSOR): a lookup costs nothing there.
+# Replaced the base unsloth UD-Q6_K_XL deployment (profile qwen4) on 2026-12-05.
+#
+# Needs llama.cpp with Qwen4 support (ggml-org/llama.cpp#33626, merged 2026-12-03):
+# image loom-model:llamacpp-v1.1.1 (commit 1579b025), built from model/Dockerfile with
+# --build-arg LLAMA_COMMIT=1579b02545274244eb159d204218d8dfab37baf0. The older images
+# cannot load this arch.
+#
+# Thinking: Qwen4 knows reasoning_effort xhigh | high | low | off (default high);
+# clients pick per request. The stock template raises on "medium" and on "off" (llama-
+# server sends enable_thinking:true beside it), so the profile serves a patched copy
+# that accepts both. enable_thinking:false (the façade's LOOM_BACKEND_NO_THINK) = "off".
+#
+# Context 409,600 with f16 KV: the sparse-attention FA kernel only runs on f16 KV
+# (q8_0 support is ggml-org/llama.cpp#33682, still open), so f16 decodes +38% at 100K and
+# +74% at 250K over q8_0 for 1.5 GB per card. -ts 21,19 moves one layer to GPU 0; with the
+# default even split GPU 1 OOMs prefilling ~250K tokens.
+# EXTRA_ARGS: -lzm off (no lazy expert paging: weights are resident anyway, +2% decode),
+# -ub 1024 -b 4096 (+15% prefill at 10K). Threads stay default: with everything on the GPUs
+# -t makes no difference, and -t 48 halves speed whenever experts sit on the CPU.
+name: loom-model
+services:
+  model:
+    image: loom-model:llamacpp-v1.1.1
+    environment:
+      LOOM_MODEL_PROFILE: qwen4-uncensored
+      MAIN_GGUF: /models/qwen4-35B-A3B-uncensored/Qwen4-35B-A3B-Uncensored-Q8-E6-MTP.gguf
+      MMPROJ: /models/qwen4-35B-A3B-uncensored/mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf
+      MTP_GGUF: ""   # head is embedded in MAIN_GGUF (see Quant above)
+      OVERRIDE_TENSOR: per_layer_token_embd=CPU
+      # The official Qwen4 template (as embedded in the GGUF) with one block patched:
+      # reasoning_effort "off" wins over the enable_thinking:true llama-server sends,
+      # and medium/minimal/max map to high/low/xhigh. Source copy, kept in the repo:
+      # deploy/templates/qwen4-35b-a3b.chat-template.jinja (install it beside the weights).
+      CHAT_TEMPLATE_FILE: /models/qwen4-35B-A3B-uncensored/chat-template.jinja
+      ALIAS: qwen4-35b-a3b-uncensored-q8e6
+      CTX_SIZE: "409600"
+      KV_TYPE: f16
+      EXTRA_ARGS: "-lzm off -ub 1024 -b 4096 -ts 21,19"
+      VISION: "1"
+      THINKING: "1"
+      REASONING_EFFORT: default
+      REASONING_FORMAT: deepseek
+      REASONING_PRESERVE: "1"
+      TEMP: "1.0"
+      TOP_P: "0.95"
+      TOP_K: "20"
+      MIN_P: "0.0"
+      SPEC: "mtp"
+      # n=1: n=2 is +5% on code but -13% on prose (acceptance 0.34), 2026-12-05 sweep
+      DRAFT_N_MAX: "1"
+      LORA_GGUF: ""

@@ -1,3 +1,5 @@
+# NOTE 2026-12-05: weights deleted from the HP host to free SSD space (see
+# docs/research/evidence/qwen4-uncensored-fit-2026-12-05.md). Re-download before swapping in.
 # Override profile: base Qwen3.8-27B + the pi coding-agent LoRA
 # (harness-hub/Qwen3.8-27B-pi-adapted, Apache-2.0), served INSTEAD OF the default
 # model on the same port. Both GPUs hold one Q8 model, so this is a swap, never a

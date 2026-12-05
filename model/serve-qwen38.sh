@@ -92,6 +92,9 @@ OVERRIDE_TENSOR="${OVERRIDE_TENSOR:-}"
 # Extra GGUF shards (--ple/--shard), comma separated (empty = none): e.g. a Qwen4
 # n-gram table at another precision than the one bundled with the quant.
 PLE_GGUF="${PLE_GGUF:-}"
+# Further llama-server flags, word-split on whitespace (empty = none), for tuning knobs
+# with no dedicated variable: e.g. "-ts 1,1.2 -ub 1024 -t 24". Appended last.
+EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 VISION="${VISION:-1}"
 LLAMA_SERVER="${LLAMA_SERVER:-/usr/local/bin/llama-server}"
@@ -170,8 +173,12 @@ fi
 if [[ -n "$LORA_GGUF" ]]; then
     ARGS+=(--lora "$LORA_GGUF")
 fi
+if [[ -n "$EXTRA_ARGS" ]]; then
+    read -r -a EXTRA <<<"$EXTRA_ARGS"
+    ARGS+=("${EXTRA[@]}")
+fi
 
 echo "${ALIAS} — llama.cpp in Loom"
-echo "  API: http://${HOST_ADDR}:${PORT}/v1 | ctx ${CTX_SIZE} | KV ${KV_TYPE} | spec ${SPEC} | vision ${VISION} | lora ${LORA_GGUF:-none} | thinking ${THINKING} | mtp-head ${MTP_GGUF:-embedded} | ot ${OVERRIDE_TENSOR:-none}"
+echo "  API: http://${HOST_ADDR}:${PORT}/v1 | ctx ${CTX_SIZE} | KV ${KV_TYPE} | spec ${SPEC} | vision ${VISION} | lora ${LORA_GGUF:-none} | thinking ${THINKING} | mtp-head ${MTP_GGUF:-embedded} | ot ${OVERRIDE_TENSOR:-none} | extra ${EXTRA_ARGS:-none}"
 
 exec "$LLAMA_SERVER" "${ARGS[@]}"
