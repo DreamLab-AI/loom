@@ -1,3 +1,4 @@
+# llama.cpp runtime upgraded to v1.0.0 on 2026-11-14; model settings retained.
 # HP's shared model: text, tools and image input through the Loom facade.
 # Deployed 2026-10-29: HemmingwayAI/Hemmingway-1.5 (a Qwen3.8-27B finetune) at
 # Q8_0, MTP speculative decoding (n=3), full 262K context, layer-split over both
@@ -6,13 +7,13 @@
 # stock template, which raises on multiple system or developer messages. DFlash
 # stays off: the pinned server does not support it with image turns. No new LAN port.
 #
-# Rollback to Heretic Qwen3.8-27B: MAIN_GGUF=/models/qwen3.8-27B-heretic/RVN-Q8_0.gguf,
+# Rollback to Heretic Qwen3.8-27B (weights deleted from the HP host 2026-12-05): MAIN_GGUF=/models/qwen3.8-27B-heretic/RVN-Q8_0.gguf,
 # CHAT_TEMPLATE_FILE=/models/qwen3.8-27B-heretic/chat-template.jinja,
 # ALIAS=qwen3.8-27b-heretic-q8_0, SPEC=off; then `docker compose ... up -d --force-recreate model`.
 name: loom-model
 services:
   model:
-    image: loom-model:b11982  # llama.cpp b11982; rollback: loom-model:local (cc83d7b)
+    image: loom-model:llamacpp-v1.0.0  # rollback: loom-model:b11982
     container_name: loom-model
     entrypoint: [bash, /usr/local/bin/serve-qwen38.sh]
     network_mode: host
@@ -20,9 +21,9 @@ services:
     gpus: all
     environment:
       MAIN_GGUF: /models/hemmingway-1.5/HemmingwayAI_Hemmingway-1.5-Q8_0.gguf
-      # Base Qwen3.8 projector: n_embd matches, but Hemmingway was published text-only,
+      # Base Qwen3.8 projector (copied beside the weights 2026-12-04): n_embd matches, but Hemmingway was published text-only,
       # so image input is smoke-tested (red-square probe), not qualified.
-      MMPROJ: /models/qwen3.8-27B/mmproj-BF16.gguf
+      MMPROJ: /models/hemmingway-1.5/mmproj-BF16.gguf
       CHAT_TEMPLATE_FILE: /models/hemmingway-1.5/chat-template.jinja
       ALIAS: hemmingway-1.5-q8_0
       CTX_SIZE: "262144"

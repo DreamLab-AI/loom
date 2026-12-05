@@ -1,0 +1,24 @@
+# NOTE 2026-12-05: weights deleted from the HP host to free SSD space (see
+# docs/research/evidence/qwen4-uncensored-fit-2026-12-05.md). Re-download before swapping in.
+# Override profile: Heretic abliterated Qwen3.8-27B Q8_0 (RVN-Q8_0.gguf), served
+# INSTEAD OF the default model on the same port (one Q8 model fills both GPUs).
+# Layer it over the base file; do not run it alone:
+#
+#   deploy/model-swap.sh heretic       # swap in (idle check, health wait, smoke, rollback)
+#   deploy/model-swap.sh hemmingway    # swap back to the default
+#
+# From the rollback recipe in compose.model-vision.yml. The abliteration strips the
+# GGUF's chat template (hence the base Qwen3.8 template beside the weights) and the
+# embedded MTP head (hence SPEC=off). REASONING_FORMAT=deepseek is inherited from the
+# base file: the template is Content-only to llama.cpp, so <think> must be parsed out.
+# The pi LoRA targets base weights only and must never be stacked on Heretic.
+name: loom-model
+services:
+  model:
+    environment:
+      LOOM_MODEL_PROFILE: heretic
+      MAIN_GGUF: /models/qwen3.8-27B-heretic/RVN-Q8_0.gguf
+      CHAT_TEMPLATE_FILE: /models/qwen3.8-27B-heretic/chat-template.jinja
+      ALIAS: qwen3.8-27b-heretic-q8_0
+      SPEC: "off"
+      LORA_GGUF: ""
