@@ -27,6 +27,13 @@ compose changes require service recreation; they do not modify a running node.
 The 2026-10-29 pre-rebuild probe confirmed `/health` and a synthetic Noul request
 on the local façade, not an end-to-end deployed Loom request.
 
+## Caller tokens and signed attestations
+
+[`auth-and-signed-attest.md`](auth-and-signed-attest.md) covers the two opt-in
+protections on the façade: bearer tokens for callers (`LOOM_AUTH_TOKENS_FILE`)
+and the human's signed kind-31403 decision on `POST /loom/attest`
+(`LOOM_ATTEST_SIGNERS`). Both are off unless configured.
+
 ## GOVERNANCE (authority chain — read top-down)
 
 ```
