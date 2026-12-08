@@ -21,12 +21,24 @@
 # reload tick's restart, returns the service to normal; nothing here needs to
 # know the service fell back.
 #
+# The ontomark pin comes from the corpus revision being built (its publish
+# workflow, see deploy/ontomark-pin.sh), because the vocabulary format moves with
+# the tool and an old pinned build cannot read a newer corpus. deploy/ontomark-release.env
+# is the fallback, used when that revision names no tag, and the override.
+#
+# A failed build is made visible: the tool's stderr tail goes to the log (journal)
+# and to $LOOM_STATE_DIR/last-failure, which a successful run removes.
+#
 # Configuration (environment; defaults suit the HP checkout layout):
 #   LOOM_HOME         ~/githubs/loom          checkout holding target/release binaries and deploy/
 #   LOOM_DATA_DIR     $LOOM_HOME/data         the directory the service reads (bind-mounted :ro)
 #   LOOM_SOURCE_REPO  ~/githubs/visionGraph   visionGraph checkout (fetched, never modified)
 #   LOOM_SOURCE_REF   origin/HEAD             the ref to promote (the remote default branch)
 #   LOOM_STATE_DIR    ~/.local/state/loom     bundles, ontomark cache, lock
+#   LOOM_ONTOMARK_PIN corpus                  `corpus`: pin from the revision's publish workflow (falls back
+#                                             to deploy/ontomark-release.env if it names no tag);
+#                                             `local`: always deploy/ontomark-release.env
+#   LOOM_PIN_WORKFLOW .github/workflows/publish.yml   where the revision keeps its pin
 #   LOOM_KEEP_BUNDLES 5                       built bundles kept for rollback and for the
 #                                             service's start-up fallback (see below)
 set -euo pipefail
@@ -42,6 +54,30 @@ BIN="$LOOM_HOME/target/release"
 log() { printf '%s loom-nightly: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
+# run_step NAME STDERR_FILE CMD...: run a build step with its stderr captured, then
+# replayed. On failure the tail of that stderr goes to the log (so the journal
+# has it) and to $STATE_DIR/last-failure, and the script exits non-zero. A
+# successful run removes last-failure.
+FAIL_TAIL_LINES=20
+run_step() {
+    local name="$1" errfile="$2" rc=0
+    shift 2
+    "$@" 2>"$errfile" || rc=$?
+    [[ -s "$errfile" ]] && cat "$errfile" >&2
+    if ((rc != 0)); then
+        local tail_text
+        tail_text="$(tail -n "$FAIL_TAIL_LINES" "$errfile" 2>/dev/null | tr -d '\000')"
+        log "ERROR: $name failed (exit $rc) for ${WANT:-?} with ontomark ${ONTOMARK_RELEASE_TAG:-?}"
+        while IFS= read -r line; do log "  $name: $line"; done <<<"$tail_text"
+        {
+            printf 'time=%s\nstep=%s\nexit=%s\ngeneration=%s\nontomark=%s\npin_from=%s\n--- stderr tail ---\n%s\n' \
+                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$rc" "${WANT:-?}" "${ONTOMARK_RELEASE_TAG:-?}" \
+                "${PIN_ORIGIN:-?}" "$tail_text"
+        } >"$STATE_DIR/last-failure.tmp" && mv "$STATE_DIR/last-failure.tmp" "$STATE_DIR/last-failure"
+        exit "$rc"
+    fi
+}
+
 for tool in git sha256sum flock; do
     command -v "$tool" >/dev/null || die "$tool is required"
 done
@@ -50,10 +86,15 @@ for exe in promote_generation reload_published_generation promote_vault_build; d
 done
 [[ -d "$SOURCE_REPO/.git" || -f "$SOURCE_REPO/.git" ]] || die "$SOURCE_REPO is not a git checkout"
 
-# The pin. Sourced, never floated: the tag and the digest both come from the file.
+# The fallback pin. Sourced, never floated: the tag and the digest both come from the file.
 # shellcheck source=deploy/ontomark-release.env
 source "$LOOM_HOME/deploy/ontomark-release.env"
 : "${ONTOMARK_RELEASE_REPO:?}" "${ONTOMARK_RELEASE_TAG:?}" "${ONTOMARK_ASSET:?}" "${ONTOMARK_SHA256:?}"
+# shellcheck source=deploy/ontomark-pin.sh
+source "$LOOM_HOME/deploy/ontomark-pin.sh"
+PIN_MODE="${LOOM_ONTOMARK_PIN:-corpus}"
+PIN_WORKFLOW="${LOOM_PIN_WORKFLOW:-.github/workflows/publish.yml}"
+case "$PIN_MODE" in corpus | local) ;; *) die "LOOM_ONTOMARK_PIN must be corpus or local, not $PIN_MODE" ;; esac
 
 umask 022
 mkdir -p "$STATE_DIR/bundles" "$STATE_DIR/ontomark"
@@ -72,6 +113,34 @@ if INSTALLED="$("$BIN/reload_published_generation" verify --data-dir "$DATA_DIR"
     echo "current $WANT"
     exit 0
 fi
+
+# 2b. Which ontomark? The one the revision about to be built names for itself.
+PIN_ORIGIN="deploy/ontomark-release.env"
+if [[ "$PIN_MODE" == corpus ]]; then
+    if PIN_TEXT="$(git -C "$SOURCE_REPO" show "$SHA:$PIN_WORKFLOW" 2>/dev/null | ontomark_pin_parse)" \
+        && [[ -n "$PIN_TEXT" ]]; then
+        rc=0
+        ontomark_pin_check <<<"$PIN_TEXT" || rc=$?
+        case "$rc" in
+            0)
+                while IFS='=' read -r key value; do
+                    case "$key" in
+                        ONTOMARK_RELEASE_REPO) [[ -z "$value" ]] || ONTOMARK_RELEASE_REPO="$value" ;;
+                        ONTOMARK_RELEASE_TAG) ONTOMARK_RELEASE_TAG="$value" ;;
+                        ONTOMARK_ASSET) [[ -z "$value" ]] || ONTOMARK_ASSET="$value" ;;
+                        ONTOMARK_SHA256) ONTOMARK_SHA256="$value" ;;
+                    esac
+                done <<<"$PIN_TEXT"
+                PIN_ORIGIN="$SHA:$PIN_WORKFLOW"
+                ;;
+            4) die "$SHA:$PIN_WORKFLOW names an ontomark tag but no valid sha256 (64 lowercase hex); refusing to run an unverified tool" ;;
+            *) log "$SHA:$PIN_WORKFLOW names no ontomark tag; using the local pin" ;;
+        esac
+    else
+        log "$SHA has no $PIN_WORKFLOW pin; using the local pin"
+    fi
+fi
+log "ontomark pin $ONTOMARK_RELEASE_TAG from $PIN_ORIGIN"
 
 # 3. The pinned ontomark, checksum-verified, cached by tag.
 ONTOMARK="$STATE_DIR/ontomark/$ONTOMARK_RELEASE_TAG/ontomark"
@@ -101,7 +170,7 @@ fi
 WORK="$(mktemp -d "$STATE_DIR/bundles/.build-${SHA:0:9}.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 git clone --quiet --shared --no-checkout "$SOURCE_REPO" "$WORK/src"
-git -C "$WORK/src" checkout --quiet --detach "$SHA"
+git -C "$WORK/src" checkout --quiet --detach "$SHA" # by full commit hash only, never a branch name
 log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
 # The flags are those of visionGraph's own publish workflow, so the Loom serves
 # the closure that is published (.github/workflows/publish.yml, step
@@ -128,7 +197,7 @@ log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
 # The publish workflow's `ontomark validate --vault all` and
 # `ontomark repair bodies --vault all --check` are gates on the source, not part
 # of the build, and are left to visionGraph's CI.
-"$ONTOMARK" --repo "$WORK/src" build \
+run_step "ontomark build" "$WORK/build.err" "$ONTOMARK" --repo "$WORK/src" build \
     --vault all \
     --out "$WORK/out" \
     --publish-out "$WORK/publish" \
@@ -137,7 +206,7 @@ log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
     --stats \
     --with-rvdb
 [[ -f "$WORK/out/data/.generation.json" ]] || die "the build produced no data/.generation.json"
-"$BIN/promote_vault_build" --data "$WORK/out/data"
+run_step "promote_vault_build" "$WORK/pvb.err" "$BIN/promote_vault_build" --data "$WORK/out/data"
 
 # Only a complete bundle gets a final name.
 FINAL="$STATE_DIR/bundles/$SHA"
@@ -148,12 +217,14 @@ mv "$WORK/out" "$FINAL"
 chmod -R a+rX "$FINAL"
 
 # 5. Validate, install atomically, stamp, log. Non-zero if it refuses.
-"$BIN/promote_generation" \
+run_step "promote_generation" "$STATE_DIR/.promote.err" "$BIN/promote_generation" \
     --bundle "$FINAL/data" \
     --data-dir "$DATA_DIR" \
     --source-repo "$SOURCE_REPO" \
     --log "$DATA_DIR/promotions.jsonl" \
     --promoted-by loom-nightly
+
+rm -f "$STATE_DIR/last-failure" "$STATE_DIR/.promote.err"
 
 # 6. Keep the newest $KEEP built bundles (rollback needs them); never the one just installed.
 # shellcheck disable=SC2012
