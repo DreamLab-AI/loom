@@ -1,0 +1,59 @@
+# NOTE 2026-12-05: weights deleted from the HP host to free SSD space (see
+# docs/research/evidence/qwen4-uncensored-fit-2026-12-05.md). Re-download before swapping in.
+# Override profile: Qwen/Qwen4-35B-A3B (Apache-2.0), served INSTEAD OF the default
+# model on the same port (:8085 raw, :8084 through the façade). Layer it over the
+# base file; do not run it alone:
+#
+#   deploy/model-swap.sh qwen4         # swap in (idle check, health wait, smoke, rollback)
+#   deploy/model-swap.sh hemmingway    # swap back to the default
+#
+# Model: 35B MoE (3B active, 256 experts, 8 routed + 1 shared), 40 layers in a
+# 3x Gated DeltaNet : 1x Qwen Sparse Attention pattern, plus a 20B per-layer n-gram
+# table ("engram") and a 1-layer MTP head; native 1,048,576 context; image input.
+# Weights: unsloth/Qwen4-35B-A3B-GGUF  UD-Q6_K_XL/*, mmproj-BF16.gguf, MTP/*  -> /models/qwen4-35B-A3B
+# Quant: unsloth UD-Q6_K_XL. Shard 1 (30.5 GB) holds the weights and goes on the GPUs.
+# Shard 2 (21.8 GB) holds only the n-gram table at Q8_0; it stays in host RAM
+# (OVERRIDE_TENSOR) because a table lookup costs nothing on the CPU.
+#
+# Needs llama.cpp with Qwen4 support (ggml-org/llama.cpp#33626, merged 2026-12-03):
+# image loom-model:llamacpp-v1.1.1 (commit 1579b025), built from model/Dockerfile with
+# --build-arg LLAMA_COMMIT=1579b02545274244eb159d204218d8dfab37baf0. The older images
+# cannot load this arch.
+#
+# Thinking: Qwen4 knows reasoning_effort xhigh | high | low | off (default high);
+# clients pick per request. The stock template raises on "medium" and on "off" (llama-
+# server sends enable_thinking:true beside it), so the profile serves a patched copy
+# that accepts both. enable_thinking:false (the façade's LOOM_BACKEND_NO_THINK) = "off".
+#
+# Context: 1,048,576 does not fit (CUDA OOM on GPU 0 allocating a 4 GB compute buffer
+# with q8_0 KV, MTP and vision, 2026-12-04); 524,288 fits.
+name: loom-model
+services:
+  model:
+    image: loom-model:llamacpp-v1.1.1
+    environment:
+      LOOM_MODEL_PROFILE: qwen4
+      MAIN_GGUF: /models/qwen4-35B-A3B/UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf
+      MMPROJ: /models/qwen4-35B-A3B/mmproj-BF16.gguf
+      MTP_GGUF: /models/qwen4-35B-A3B/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf
+      OVERRIDE_TENSOR: per_layer_token_embd=CPU
+      # The official Qwen4 template (as embedded in the GGUF) with one block patched:
+      # reasoning_effort "off" wins over the enable_thinking:true llama-server sends,
+      # and medium/minimal/max map to high/low/xhigh. Source copy, kept in the repo:
+      # deploy/templates/qwen4-35b-a3b.chat-template.jinja (install it beside the weights).
+      CHAT_TEMPLATE_FILE: /models/qwen4-35B-A3B/chat-template.jinja
+      ALIAS: qwen4-35b-a3b
+      CTX_SIZE: "524288"
+      VISION: "1"
+      THINKING: "1"
+      REASONING_EFFORT: default
+      REASONING_FORMAT: deepseek
+      REASONING_PRESERVE: "1"
+      TEMP: "1.0"
+      TOP_P: "0.95"
+      TOP_K: "20"
+      MIN_P: "0.0"
+      SPEC: "mtp"
+      # n=2 swept best on 2026-12-04 (docs/research/evidence/qwen4-35b-a3b-bench-2026-12-04.txt)
+      DRAFT_N_MAX: "2"
+      LORA_GGUF: ""
