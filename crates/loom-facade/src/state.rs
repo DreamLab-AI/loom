@@ -13,8 +13,11 @@ use loom_domain::{
 };
 use loom_scaffold::policy::InjectionPolicy;
 
+use crate::access::{CallerPolicy, Security};
 use crate::bundle::LoadedBundle;
 use crate::config::Config;
+#[cfg(feature = "attest")]
+use crate::routes::decision_event::AttestPolicy;
 
 /// How many of the most recent grounded requests the `/health` confidence block
 /// summarises. A fixed window keeps the block O(1) in memory and makes
@@ -140,6 +143,20 @@ pub struct AppStateInner {
     /// constructor takes stay the hexagonal ring and nothing else.
     #[cfg(feature = "attest")]
     pub ledger: std::sync::Arc<loom_attest_proofgate::ChainedLedger>,
+    /// Who may call (`LOOM_AUTH_TOKENS_FILE`). [`CallerPolicy::Open`] unless a
+    /// token file is configured.
+    pub callers: CallerPolicy,
+    /// Origins allowed cross-origin while callers need a token
+    /// (`LOOM_CORS_ORIGINS`). Unused while the policy is open.
+    pub cors_origins: Vec<axum::http::HeaderValue>,
+    /// Whether `POST /loom/attest` demands a signed decision
+    /// (`LOOM_ATTEST_SIGNERS`).
+    #[cfg(feature = "attest")]
+    pub attest_policy: AttestPolicy,
+    /// Makes "is this decision event already ledgered, else append" one step,
+    /// so two deliveries of the same event cannot both append.
+    #[cfg(feature = "attest")]
+    pub attest_gate: tokio::sync::Mutex<()>,
 }
 
 /// Cheap-to-clone handle to the port bundle (axum extension state).
@@ -178,9 +195,51 @@ impl AppState {
             ledger: std::sync::Arc::new(loom_attest_proofgate::ChainedLedger::with_path(
                 config.ledger_path.clone(),
             )),
+            // A configured setting starts out `Unloaded`, not off: until
+            // `with_security` installs what start-up loaded, the router
+            // refuses rather than serve as if nothing had been asked for.
+            callers: if config.auth_tokens_file.is_some() {
+                CallerPolicy::Unloaded
+            } else {
+                CallerPolicy::Open
+            },
+            cors_origins: Vec::new(),
+            #[cfg(feature = "attest")]
+            attest_policy: if config.attest_signers.is_some() {
+                AttestPolicy::Unloaded
+            } else {
+                AttestPolicy::Unsigned
+            },
+            #[cfg(feature = "attest")]
+            attest_gate: tokio::sync::Mutex::new(()),
             config,
             confidence: ConfidenceWindow::default(),
         }))
+    }
+
+    /// Install the security settings start-up loaded
+    /// ([`Security::load`]). Call it on the freshly built state, before the
+    /// router is.
+    ///
+    /// A setting the configuration asks for but `security` does not carry
+    /// stays refused, never open.
+    ///
+    /// # Panics
+    /// When the state has already been cloned: the policy a router enforces
+    /// must not change underneath it.
+    #[must_use]
+    pub fn with_security(mut self, security: Security) -> Self {
+        let inner = Arc::get_mut(&mut self.0)
+            .expect("with_security is called on a freshly built state, before any clone");
+        if let Some(tokens) = security.callers {
+            inner.callers = CallerPolicy::Required(tokens);
+        }
+        inner.cors_origins = security.cors_origins;
+        #[cfg(feature = "attest")]
+        if let Some(roster) = security.attest_signers {
+            inner.attest_policy = AttestPolicy::Signed(roster);
+        }
+        self
     }
 
     /// Whether the semantic fallback may run at all: the master switch AND a

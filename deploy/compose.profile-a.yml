@@ -25,6 +25,29 @@ services:
       # default data/ledger.jsonl, which is under the read-only ../data mount
       # (every attestation failed EROFS). Backed by the loom-ledger volume.
       LOOM_LEDGER_PATH: "/var/lib/loom/ledger.jsonl"
+      # --- caller tokens and signed attestations (docs/auth-and-signed-attest.md) ---
+      # ALL OFF here: with none of these set the node behaves exactly as before.
+      # Read that document before enabling any of them; in particular the
+      # generation reloader and loom-client do not send a token yet, and
+      # Agentbox must send the token and the signed event first.
+      #
+      # Caller tokens: every route except GET /health then needs
+      # `Authorization: Bearer <token>`. The file holds `<name> <scope> <sha256>`
+      # lines, must be readable by uid 65532 only (mode 0400/0600; a compose
+      # secret is 0444 unless given `mode: 0400`), and a file that cannot be
+      # honoured stops the container at start.
+      # LOOM_AUTH_TOKENS_FILE: "/run/secrets/loom-tokens"
+      # With tokens on, CORS is no longer `*`: list the browser origins to allow.
+      # LOOM_CORS_ORIGINS: "https://forum.example.org"
+      #
+      # Signed attestations: POST /loom/attest then needs the human's signed
+      # kind-31403 event from one of these 64-hex Nostr public keys (hex, not
+      # npub). Keep it the same set as Agentbox's AGENTBOX_FORUM_GOVERNANCE_SIGNERS.
+      # LOOM_ATTEST_SIGNERS: "<64-hex pubkey>,<64-hex pubkey>"
+      #
+      # Listen address (default 0.0.0.0). 127.0.0.1 would also cut off the LAN
+      # DNAT to :8084 that this profile relies on, so leave it unset here.
+      # LOOM_FACADE_BIND: "0.0.0.0"
       LOOM_DEPLOY_PROFILE: "a"
       # Profile A runs on another host: supply a reachable sovereign endpoint.
       # An empty endpoint falls open; never forward private evidence to a cloud vendor.

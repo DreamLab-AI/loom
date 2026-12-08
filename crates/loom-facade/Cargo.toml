@@ -55,7 +55,9 @@ path = "src/bin/promote_generation.rs"
 # The governance ledger route (ADR-141). Default-on: the estate's promotion loop
 # needs a ledger endpoint, and the port has no other writer.
 default = ["attest"]
-attest = ["dep:loom-attest-proofgate"]
+# `dep:k256` rides with it: the only Schnorr verification in the facade is the
+# signed-decision check on `POST /loom/attest` (docs/auth-and-signed-attest.md).
+attest = ["dep:loom-attest-proofgate", "dep:k256"]
 
 [dependencies]
 loom-domain = { path = "../loom-domain" }
@@ -77,7 +79,9 @@ tower = { workspace = true }
 # `timeout` added on top of the workspace features so tower_http maps the
 # distill timeout to a 408 response (keeps the service error Infallible for axum).
 tower-http = { workspace = true, features = ["timeout"] }
-tokio = { workspace = true }
+# `sync`: the async mutex that makes "look for this event id, else append" one
+# step on `POST /loom/attest` (a repeated decision event must not append twice).
+tokio = { workspace = true, features = ["sync"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde = { workspace = true }
@@ -90,6 +94,16 @@ sha2 = { workspace = true }
 reqwest = { workspace = true }
 # Secure, private receipt replacement without following pre-existing temp paths.
 tempfile = "3"
+# Caller tokens (LOOM_AUTH_TOKENS_FILE): the presented token's SHA-256 is
+# compared against every configured hash in constant time.
+subtle = "2.6"
+# Token hashes, Nostr public keys, event ids and signatures are all hex on the wire.
+hex = "0.4"
+# BIP-340 Schnorr verification of the kind-31403 decision event
+# (LOOM_ATTEST_SIGNERS). RustCrypto, pure Rust, and the same crate and version
+# nostr-bbs-core signs and verifies those events with. Pinned exactly: a
+# signature check must not change under a routine `cargo update`.
+k256 = { version = "=0.14.0", default-features = false, features = ["schnorr"], optional = true }
 
 [dev-dependencies]
 futures-util = "0.3"
@@ -101,6 +115,9 @@ http-body-util = "0.1"
 # `tests/contract_live.rs` probes a RUNNING facade over real HTTP (LOOM_URL);
 # the oneshot router tests need no client, this one does.
 reqwest = { workspace = true }
+# The signed-attestation tests sign their own kind-31403 events the way the
+# forum does (`SigningKey::sign_raw` over the event id).
+k256 = { version = "=0.14.0", default-features = false, features = ["schnorr"] }
 
 [lints]
 workspace = true

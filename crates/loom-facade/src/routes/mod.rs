@@ -19,12 +19,14 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{Method, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -33,6 +35,7 @@ use loom_domain::{FusionPath, GenerationStore, Scaffold, ScaffoldOpts, ServedMod
 use loom_scaffold::message_text;
 use loom_scaffold::tuning::SYSTEM_PREAMBLE;
 
+use crate::access::CallerPolicy;
 use crate::error::ApiError;
 use crate::fusion::build_scaffold;
 use crate::jev;
@@ -41,12 +44,17 @@ use crate::state::AppState;
 
 #[cfg(feature = "attest")]
 pub mod attest;
+#[cfg(feature = "attest")]
+pub mod decision_event;
 pub mod grounding;
+mod guard;
 pub mod health;
 
 /// Build the full §9 router around an `AppState`, with the tower layer stack:
-/// timeout (`LOOM_TIMEOUT`, 408 on elapse), body-size cap, permissive CORS
-/// (mirrors `Access-Control-Allow-Origin: *`), and HTTP tracing.
+/// the caller guard (a no-op unless `LOOM_AUTH_TOKENS_FILE` is set), timeout
+/// (`LOOM_TIMEOUT`, 408 on elapse), body-size cap, CORS (permissive, mirroring
+/// `Access-Control-Allow-Origin: *`, until caller tokens are on) and HTTP
+/// tracing.
 pub fn build_router(state: AppState) -> Router {
     let timeout = Duration::from_secs(state.config.timeout_secs);
     let max_body = state.config.max_body_bytes;
@@ -70,17 +78,47 @@ pub fn build_router(state: AppState) -> Router {
     // without a writer on the serving path at all.
     #[cfg(feature = "attest")]
     let router = router
-        .route("/loom/attest", post(attest::attest))
+        .route(
+            "/loom/attest",
+            // Writing the ledger needs the `attest` scope; the check is a
+            // layer on this method of this route, not a path compared as text.
+            post(attest::attest).route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                guard::require_attest_scope,
+            )),
+        )
         .route("/loom/attest/verify", get(attest::verify));
+    let cors = cors_layer(&state);
     router
+        // Innermost of the stack, around every route and the 404 fallback:
+        // a request is identified before any handler sees it, and the layers
+        // outside still time, size-limit and trace a refusal.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard::require_caller,
+        ))
         .with_state(state)
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             timeout,
         ))
         .layer(RequestBodyLimitLayer::new(max_body))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
+}
+
+/// Permissive while the node is open, as it always was. Once callers need a
+/// token, a wildcard origin would let any web page spend a token a browser
+/// holds, so only the origins in `LOOM_CORS_ORIGINS` are allowed (none, by
+/// default) and they may send `Authorization`.
+fn cors_layer(state: &AppState) -> CorsLayer {
+    match state.callers {
+        CallerPolicy::Open => CorsLayer::permissive(),
+        CallerPolicy::Required(_) | CallerPolicy::Unloaded => CorsLayer::new()
+            .allow_origin(AllowOrigin::list(state.cors_origins.iter().cloned()))
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers([AUTHORIZATION, CONTENT_TYPE]),
+    }
 }
 
 // --- POST /mcp — the agentic plane (ADR-140 D1) -----------------------------
