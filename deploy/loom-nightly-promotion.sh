@@ -27,7 +27,8 @@
 # is the fallback, used when that revision names no tag, and the override.
 #
 # A failed build is made visible: the tool's stderr tail goes to the log (journal)
-# and to $LOOM_STATE_DIR/last-failure, which a successful run removes.
+# and to $LOOM_STATE_DIR/last-failure, which a successful run removes. The build's own
+# stdout (megabytes of --stats JSON) goes to a file in the scratch directory, not the journal.
 #
 # Configuration (environment; defaults suit the HP checkout layout):
 #   LOOM_HOME         ~/githubs/loom          checkout holding target/release binaries and deploy/
@@ -63,7 +64,11 @@ run_step() {
     local name="$1" errfile="$2" rc=0
     shift 2
     "$@" 2>"$errfile" || rc=$?
-    [[ -s "$errfile" ]] && cat "$errfile" >&2
+    # A step's stderr can run to thousands of lines (git, on a damaged object store);
+    # on failure only its tail is replayed, so the journal's rate limit cannot drop it.
+    if ((rc == 0)) && [[ -s "$errfile" ]] && (($(wc -l <"$errfile") <= 50)); then
+        cat "$errfile" >&2
+    fi
     if ((rc != 0)); then
         local tail_text
         tail_text="$(tail -n "$FAIL_TAIL_LINES" "$errfile" 2>/dev/null | tr -d '\000')"
@@ -123,11 +128,24 @@ if [[ "$PIN_MODE" == corpus ]]; then
         ontomark_pin_check <<<"$PIN_TEXT" || rc=$?
         case "$rc" in
             0)
+                # The corpus chooses the version (tag, asset name, digest). It does not choose
+                # where the binary comes from: the repository stays the Loom's own, reviewed value.
                 while IFS='=' read -r key value; do
                     case "$key" in
-                        ONTOMARK_RELEASE_REPO) [[ -z "$value" ]] || ONTOMARK_RELEASE_REPO="$value" ;;
-                        ONTOMARK_RELEASE_TAG) ONTOMARK_RELEASE_TAG="$value" ;;
-                        ONTOMARK_ASSET) [[ -z "$value" ]] || ONTOMARK_ASSET="$value" ;;
+                        ONTOMARK_RELEASE_REPO)
+                            [[ -z "$value" || "$value" == "$ONTOMARK_RELEASE_REPO" ]] \
+                                || die "$SHA:$PIN_WORKFLOW names release repository $value, not $ONTOMARK_RELEASE_REPO; refusing"
+                            ;;
+                        ONTOMARK_RELEASE_TAG)
+                            [[ "$value" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] || die "$SHA:$PIN_WORKFLOW ontomark tag '$value' is not a release tag"
+                            ONTOMARK_RELEASE_TAG="$value"
+                            ;;
+                        ONTOMARK_ASSET)
+                            [[ -z "$value" ]] || {
+                                [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "$SHA:$PIN_WORKFLOW ontomark asset '$value' is not a plain file name"
+                                ONTOMARK_ASSET="$value"
+                            }
+                            ;;
                         ONTOMARK_SHA256) ONTOMARK_SHA256="$value" ;;
                     esac
                 done <<<"$PIN_TEXT"
@@ -169,8 +187,9 @@ fi
 # 4. Build in a private directory, from a clean detached clone at exactly $SHA.
 WORK="$(mktemp -d "$STATE_DIR/bundles/.build-${SHA:0:9}.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
-git clone --quiet --shared --no-checkout "$SOURCE_REPO" "$WORK/src"
-git -C "$WORK/src" checkout --quiet --detach "$SHA" # by full commit hash only, never a branch name
+run_step "git clone" "$WORK/clone.err" git clone --quiet --shared --no-checkout "$SOURCE_REPO" "$WORK/src"
+# by full commit hash only, never a branch name
+run_step "git checkout" "$WORK/checkout.err" git -C "$WORK/src" checkout --quiet --detach "$SHA"
 log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
 # The flags are those of visionGraph's own publish workflow, so the Loom serves
 # the closure that is published (.github/workflows/publish.yml, step
@@ -204,7 +223,7 @@ run_step "ontomark build" "$WORK/build.err" "$ONTOMARK" --repo "$WORK/src" build
     --with-markdown-mirror \
     --certificate-out "$WORK/out/certificate" \
     --stats \
-    --with-rvdb
+    --with-rvdb >"$WORK/build.out"   # --stats writes megabytes of JSON to stdout; keep it out of the journal
 [[ -f "$WORK/out/data/.generation.json" ]] || die "the build produced no data/.generation.json"
 run_step "promote_vault_build" "$WORK/pvb.err" "$BIN/promote_vault_build" --data "$WORK/out/data"
 

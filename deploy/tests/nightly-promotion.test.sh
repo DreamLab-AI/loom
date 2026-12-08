@@ -55,7 +55,9 @@ make_stub_ontomark() { # make_stub_ontomark PATH
 #!/usr/bin/env bash
 # stub ontomark: logs its identity and the commit it was given; STUB_FAIL=1 fails like the real tool
 echo "stub-ontomark ${STUB_ID:-?} head=$(git -C "$2" rev-parse HEAD) detached=$(git -C "$2" symbolic-ref -q HEAD >/dev/null && echo no || echo yes)" >>"${STUB_LOG:?}"
+echo "STDOUT-STATS-NOISE"
 if [[ "${STUB_FAIL:-}" == 1 ]]; then
+    for i in $(seq 1 100); do echo "noise line $i" >&2; done
     printf 'warming up\n' >&2
     printf 'ontomark: ontology/vocabulary.yaml: working_types: invalid type: map, expected a set at line 101\n' >&2
     exit 1
@@ -73,7 +75,7 @@ new_world() { # new_world NAME WORKFLOW-FILE-OR-EMPTY  -> sets W (world dir)
     # the fallback ("local") pin: a different tag, whose stub carries id=local
     make_stub_ontomark "$W/stub-local"
     cat >"$W/home/deploy/ontomark-release.env" <<ENV
-ONTOMARK_RELEASE_REPO=Example/ontomark
+ONTOMARK_RELEASE_REPO=DreamLab-AI/ontomark
 ONTOMARK_RELEASE_TAG=v0.9.0
 ONTOMARK_ASSET=ontomark-x86_64-unknown-linux-gnu
 ONTOMARK_SHA256=$(sha_of "$W/stub-local")
@@ -102,6 +104,7 @@ nightly() { # nightly WORLD [ENV=VAL...]: runs the script, output in $W/out, exi
     env "$@" LOOM_HOME="$W/home" LOOM_DATA_DIR="$W/data" LOOM_SOURCE_REPO="$W/corpus" LOOM_SOURCE_REF=origin/HEAD \
         LOOM_STATE_DIR="$W/state" STUB_LOG="$W/stub.log" bash "$W/home/deploy/loom-nightly-promotion.sh" >"$W/out" 2>&1
     RC=$?
+    if [[ -n "${TEST_VERBOSE:-}" ]]; then sed 's/^/    | /' "$W/out" | tail -n 12; fi
 }
 workflow() { # workflow FILE TAG SHA
     cat >"$1" <<YML
@@ -124,6 +127,7 @@ nightly "$W" STUB_ID=new
 check "corpus pin: run succeeds" test "$RC" = 0
 check "corpus pin: log names the tag and the revision it came from" grep -q "ontomark pin v0.15.0 from .*:.github/workflows/publish.yml" "$W/out"
 check "corpus pin: the v0.15.0 tool ran, not the local v0.9.0" grep -q "stub-ontomark new head=$(git -C "$W/corpus" rev-parse origin/main) detached=yes" "$W/stub.log"
+check "corpus pin: the tool's stdout stays out of the log" bash -c "! grep -q STDOUT-STATS-NOISE '$W/out'"
 check "corpus pin: no last-failure after success" test ! -e "$W/state/last-failure"
 
 # 2. override: LOOM_ONTOMARK_PIN=local uses the script's own pin
@@ -136,6 +140,7 @@ check "local override: ran the v0.9.0 pin" grep -q "ontomark pin v0.9.0 from dep
 nightly "$W" STUB_ID=new STUB_FAIL=1
 check "failed build: non-zero exit" test "$RC" != 0
 check "failed build: stderr tail in the log line" grep -q "ontomark build: ontomark: ontology/vocabulary.yaml: working_types: invalid type" "$W/out"
+check "failed build: only the stderr tail is replayed (noise line 1 is not)" bash -c "! grep -q 'noise line 1\$' '$W/out' && grep -q 'noise line 100' '$W/out'"
 check "failed build: last-failure written" grep -q "working_types: invalid type" "$W/state/last-failure"
 check "failed build: last-failure names step, tool and revision" bash -c "grep -q '^step=ontomark build' '$W/state/last-failure' && grep -q '^ontomark=v0.15.0' '$W/state/last-failure' && grep -q '^generation=visionGraph@' '$W/state/last-failure'"
 check "failed build: scratch build directory removed" test -z "$(ls -A "$W/state/bundles" 2>/dev/null | grep '^\.build-' || true)"
@@ -157,6 +162,20 @@ nightly "$W" STUB_ID=x
 check "tag without sha: refused" test "$RC" != 0
 check "tag without sha: clear message" grep -q "names an ontomark tag but no valid sha256" "$W/out"
 check "tag without sha: no tool ran" test ! -s "$W/stub.log"
+
+# 4b. the corpus may choose the version but not the repository, nor a path-like tag or asset
+for case in "repo|ONTOMARK_RELEASE_REPO: Evil/ontomark|names release repository" \
+            "tag|ONTOMARK_RELEASE_TAG: v1/../../x|is not a release tag" \
+            "asset|ONTOMARK_ASSET: ../../bin/sh|is not a plain file name"; do
+    IFS='|' read -r name line msg <<<"$case"
+    new_world "bad-$name" ""; mkdir -p "$W/corpus/.github/workflows"
+    workflow "$W/corpus/.github/workflows/publish.yml" v0.15.0 "$NEW_SHA"
+    key="${line%%:*}"; sed -i "/$key:/d" "$W/corpus/.github/workflows/publish.yml"; echo "  $line" >>"$W/corpus/.github/workflows/publish.yml"
+    git -C "$W/corpus" add -A; git -C "$W/corpus" commit -q -m bad; git -C "$W/corpus" push -q origin HEAD:main 2>/dev/null
+    git -C "$W/corpus" remote set-head origin main >/dev/null 2>&1
+    nightly "$W" STUB_ID=x
+    check "corpus naming a bad $name: refused" bash -c "test $RC != 0 && grep -q '$msg' '$W/out' && test ! -s '$W/stub.log'"
+done
 
 # 5. corpus revision with no workflow: falls back to the local pin
 new_world c ""
