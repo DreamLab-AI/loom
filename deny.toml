@@ -17,6 +17,11 @@ ignore = [
     # deserialisation surface in the Loom). Upstream swap tracked in the
     # ruvector repo; the Loom itself never depends on bincode directly.
     "RUSTSEC-2025-0141",
+    # chrono is unmaintained (no fixed release exists). Pulled only by the
+    # ruvector-core sibling for timestamps on its local storage records; the
+    # Loom never depends on chrono directly and parses no untrusted dates
+    # with it. Upstream swap belongs in the ruvector repo.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]
