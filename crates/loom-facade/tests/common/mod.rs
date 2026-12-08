@@ -191,6 +191,9 @@ pub struct TestEnvBuilder {
     profile: Option<String>,
     data_dir: Option<std::path::PathBuf>,
     jev: Option<loom_facade::jev::JevConfig>,
+    security: Option<loom_facade::Security>,
+    auth_tokens_file: Option<String>,
+    attest_signers: Option<String>,
 }
 
 impl TestEnvBuilder {
@@ -214,7 +217,30 @@ impl TestEnvBuilder {
             profile: None,
             data_dir: None,
             jev: None,
+            security: None,
+            auth_tokens_file: None,
+            attest_signers: None,
         }
+    }
+
+    /// Install loaded security settings (caller tokens, CORS origins, the
+    /// attestation signer roster), as the binary does after `Security::load`.
+    pub fn with_security(mut self, security: loom_facade::Security) -> Self {
+        self.security = Some(security);
+        self
+    }
+
+    /// Set `LOOM_AUTH_TOKENS_FILE` in the config WITHOUT loading it: the state
+    /// a caller would be in if it built the router and skipped `Security::load`.
+    pub fn with_unloaded_auth_tokens_file(mut self, path: &str) -> Self {
+        self.auth_tokens_file = Some(path.to_owned());
+        self
+    }
+
+    /// Set `LOOM_ATTEST_SIGNERS` in the config WITHOUT loading it.
+    pub fn with_unloaded_attest_signers(mut self, list: &str) -> Self {
+        self.attest_signers = Some(list.to_owned());
+        self
     }
 
     /// Jev option settings (default: the off default).
@@ -375,6 +401,8 @@ impl TestEnvBuilder {
                 .ledger_path
                 .clone()
                 .unwrap_or_else(|| Config::default().ledger_path),
+            auth_tokens_file: self.auth_tokens_file.clone(),
+            attest_signers: self.attest_signers.clone(),
             ..Config::default()
         };
 
@@ -401,6 +429,10 @@ impl TestEnvBuilder {
             InjectionPolicy::default(),
             config,
         );
+        let state = match self.security {
+            Some(security) => state.with_security(security),
+            None => state,
+        };
 
         TestEnv {
             state,
@@ -442,6 +474,34 @@ pub async fn call(
     let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
     let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, json)
+}
+
+/// [`call`] with request headers, returning the response headers too — for
+/// the tests that are about `Authorization`, `WWW-Authenticate` and CORS.
+pub async fn send(
+    router: Router,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    let mut req = Request::builder().method(method).uri(uri);
+    for (name, value) in headers {
+        req = req.header(*name, *value);
+    }
+    let request = if let Some(b) = body {
+        req = req.header("content-type", "application/json");
+        req.body(Body::from(serde_json::to_vec(&b).unwrap()))
+            .unwrap()
+    } else {
+        req.body(Body::empty()).unwrap()
+    };
+    let resp = router.oneshot(request).await.expect("router oneshot");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, headers, json)
 }
 
 // --- bundle fixtures ---------------------------------------------------------

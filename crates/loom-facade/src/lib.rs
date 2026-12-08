@@ -9,6 +9,7 @@
 #![allow(clippy::missing_errors_doc)]
 #![allow(clippy::doc_markdown)]
 
+pub mod access;
 pub mod build_info;
 pub mod bundle;
 pub mod config;
@@ -26,6 +27,7 @@ pub mod state;
 
 use std::sync::Arc;
 
+pub use access::Security;
 pub use build_info::{BuildInfo, BuildReceipt, EffectiveConfig};
 pub use bundle::LoadedBundle;
 pub use config::Config;

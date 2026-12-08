@@ -279,6 +279,19 @@ impl ChainedLedger {
         Ok(self.read_entries()?.len())
     }
 
+    /// Every entry, in chain order. Reads the whole file.
+    ///
+    /// For a caller that must find a row by what its `detail` records — the
+    /// governance route answers a repeated decision with the row it already
+    /// wrote — and for listing what a verified chain holds.
+    ///
+    /// # Errors
+    /// [`LoomError::Attest`] when the ledger is unreadable or a line does not
+    /// parse.
+    pub fn entries(&self) -> Result<Vec<LedgerEntry>, LoomError> {
+        self.read_entries()
+    }
+
     /// Read and parse every entry, in file order. A missing file is an empty
     /// (intact) chain. Blank lines are skipped.
     fn read_entries(&self) -> Result<Vec<LedgerEntry>, LoomError> {

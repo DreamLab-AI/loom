@@ -14,7 +14,12 @@
 #[derive(Debug, Clone)]
 pub struct Config {
     // --- facade / transport ---
-    pub facade_port: u16,       // LOOM_FACADE_PORT (8080)
+    pub facade_port: u16, // LOOM_FACADE_PORT (8080)
+    /// `LOOM_FACADE_BIND` (`0.0.0.0`). The address the listener binds, so a
+    /// node reached only through a local proxy can sit on `127.0.0.1`. Kept as
+    /// the raw string: the binary parses it and refuses to start on a value
+    /// that is not an IP address, rather than falling back to every interface.
+    pub facade_bind: String,
     pub timeout_secs: u64,      // LOOM_TIMEOUT (600)
     pub max_body_bytes: usize,  // LOOM_MAX_BODY_BYTES (16 MiB; Python was unbounded)
     pub deploy_profile: String, // LOOM_DEPLOY_PROFILE ("a")
@@ -107,6 +112,20 @@ pub struct Config {
     /// `LOOM_JEV` (0) and the `LOOM_JEV_*` family: the opt-in System One gate
     /// (LM-01) and evidence rank/support (LM-02). See [`crate::jev`].
     pub jev: crate::jev::JevConfig,
+
+    // --- caller tokens and signed attestations (default OFF = current behaviour) ---
+    /// `LOOM_AUTH_TOKENS_FILE` (unset). The caller-token file. Set, every route
+    /// but `GET /health` needs `Authorization: Bearer <token>`. Only the path
+    /// lives here; the hashes are loaded by [`crate::access::Security::load`]
+    /// and never enter a `Config`, which is printed in receipts.
+    pub auth_tokens_file: Option<String>,
+    /// `LOOM_CORS_ORIGINS` (unset). Comma-separated origins allowed
+    /// cross-origin WHEN caller tokens are on. Ignored while they are off,
+    /// where CORS stays permissive as it always was.
+    pub cors_origins: Option<String>,
+    /// `LOOM_ATTEST_SIGNERS` (unset). Comma-separated 64-hex Nostr public keys
+    /// whose signed kind-31403 decision `POST /loom/attest` then demands.
+    pub attest_signers: Option<String>,
 }
 
 impl Config {
@@ -116,6 +135,7 @@ impl Config {
         let d = Self::default();
         Self {
             facade_port: env_parse("LOOM_FACADE_PORT", d.facade_port),
+            facade_bind: env_string("LOOM_FACADE_BIND", d.facade_bind),
             timeout_secs: env_parse("LOOM_TIMEOUT", d.timeout_secs),
             max_body_bytes: env_parse("LOOM_MAX_BODY_BYTES", d.max_body_bytes),
             deploy_profile: env_string("LOOM_DEPLOY_PROFILE", d.deploy_profile),
@@ -146,6 +166,9 @@ impl Config {
                 .ok()
                 .filter(|v| !v.is_empty()),
             jev: crate::jev::JevConfig::from_env(),
+            auth_tokens_file: env_opt_string("LOOM_AUTH_TOKENS_FILE"),
+            cors_origins: env_opt_string("LOOM_CORS_ORIGINS"),
+            attest_signers: env_opt_string("LOOM_ATTEST_SIGNERS"),
         }
     }
 
@@ -164,6 +187,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             facade_port: 8080,
+            facade_bind: "0.0.0.0".to_owned(),
             timeout_secs: 600,
             max_body_bytes: 16 * 1024 * 1024,
             deploy_profile: "a".to_owned(),
@@ -189,12 +213,21 @@ impl Default for Config {
             ledger_path: "data/ledger.jsonl".to_owned(),
             retained_bundles_dir: None,
             jev: crate::jev::JevConfig::default(),
+            auth_tokens_file: None,
+            cors_origins: None,
+            attest_signers: None,
         }
     }
 }
 
 fn env_string(key: &str, default: String) -> String {
     std::env::var(key).unwrap_or(default)
+}
+
+/// Unset and empty are the same thing: compose files pass `${VAR:-}`, and an
+/// empty path or roster must not read as "configured".
+fn env_opt_string(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
 fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {

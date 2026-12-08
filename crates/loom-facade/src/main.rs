@@ -1,11 +1,15 @@
 //! loom-facade binary — the thin composition-root over the library: build the
-//! `AppState` from env, layer the router, bind `LOOM_FACADE_PORT` (default 8080;
-//! Profile A DNATs `:8084` to this), serve. All wiring lives in the library so
-//! the router is oneshot-testable in-memory.
+//! `AppState` from env, layer the router, bind `LOOM_FACADE_BIND` (default
+//! every interface) on `LOOM_FACADE_PORT` (default 8080; Profile A DNATs
+//! `:8084` to this), serve. All wiring lives in the library so the router is
+//! oneshot-testable in-memory.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
+use anyhow::Context as _;
 use tracing_subscriber::EnvFilter;
+
+use loom_facade::access::CallerPolicy;
 
 /// `loom-facade --build-info` prints the release receipt and exits.
 ///
@@ -43,16 +47,63 @@ async fn main() -> anyhow::Result<std::process::ExitCode> {
         )
         .init();
 
-    // Activation is the one fatal startup step: a bundle that did not verify
+    // The security settings are read before anything is loaded, and a
+    // setting that is present but cannot be honoured stops the process: a
+    // token file nobody could read must not turn into a node with no tokens.
+    let config = loom_facade::Config::from_env();
+    let bind: IpAddr = config.facade_bind.parse().with_context(|| {
+        format!(
+            "LOOM_FACADE_BIND refused: {:?} is not an IP address (for example 127.0.0.1)",
+            config.facade_bind
+        )
+    })?;
+    let security = loom_facade::Security::load(&config)?;
+
+    // Activation is the other fatal startup step: a bundle that did not verify
     // must stop the process, not bind a port over content it cannot vouch for.
-    let state = loom_facade::try_app_state_from_env()?;
+    let state = loom_facade::try_app_state(config)?.with_security(security);
+    report_security(&state);
     let port = state.config.facade_port;
     let profile = state.config.deploy_profile.clone();
     let app = loom_facade::build_router(state);
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::new(bind, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(%addr, profile = %profile, "loom-facade listening");
     axum::serve(listener, app).await?;
     Ok(std::process::ExitCode::SUCCESS)
+}
+
+/// Say at start what is on and what is off, with caller names and key counts
+/// and never a token or a hash.
+fn report_security(state: &loom_facade::AppState) {
+    match &state.callers {
+        CallerPolicy::Required(tokens) => tracing::info!(
+            callers = ?tokens.names().collect::<Vec<_>>(),
+            cors_origins = state.cors_origins.len(),
+            "caller tokens REQUIRED on every route but GET /health"
+        ),
+        CallerPolicy::Open | CallerPolicy::Unloaded => {
+            tracing::info!("caller tokens off (LOOM_AUTH_TOKENS_FILE unset): every route is open");
+            if state.config.cors_origins.is_some() {
+                tracing::warn!(
+                    "LOOM_CORS_ORIGINS is set but has no effect while caller tokens are off: \
+                     CORS stays permissive"
+                );
+            }
+        }
+    }
+    #[cfg(feature = "attest")]
+    if let loom_facade::routes::decision_event::AttestPolicy::Signed(roster) = &state.attest_policy
+    {
+        tracing::info!(
+            signers = roster.len(),
+            "POST /loom/attest REQUIRES a signed kind-31403 decision by a listed key"
+        );
+    } else {
+        tracing::info!(
+            "signed attestations off (LOOM_ATTEST_SIGNERS unset): POST /loom/attest \
+             ledgers what it is sent"
+        );
+    }
 }
