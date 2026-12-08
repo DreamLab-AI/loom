@@ -61,8 +61,13 @@ services:
       LOOM_JEV_ALLOW_CLOUD: "0"
       LOOM_JEV_TIMEOUT_MS: "4000"
       # Gate stays advisory: no fitted LOOM_JEV_GATE_MIN_CONFIDENCE yet.
-      # The model-swap seam: loom-model Qwen3.8-27B on the host loopback, GPU-colocated.
-      DISTILL_BACKEND_URL: "http://127.0.0.1:8085/v1"
+      # The model-swap seam. Default: loom-model on the host loopback, GPU-colocated.
+      # To serve from a model on another host, set DISTILL_BACKEND_URL in
+      # deploy/.env (untracked). Compose reads that file on every `up`, so the
+      # generation reloader, which recreates this container with this file
+      # alone, keeps the same backend. An extra `-f` override file would be
+      # dropped by the reloader.
+      DISTILL_BACKEND_URL: "${DISTILL_BACKEND_URL:-http://127.0.0.1:8085/v1}"
       # In-proc HNSW artifact is present but gated OFF until the recall bench clears (§8.4).
       LOOM_SEMANTIC_FALLBACK: "0"
       # Reasoning backends truncate to empty below 1536 max_tokens (§10 the 400→empty trap).

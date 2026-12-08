@@ -27,3 +27,4 @@ docs/research/latex/*-blx.bib
 /data/*
 !/data/.gitkeep
 .claude/settings.local.json
+deploy/.env
