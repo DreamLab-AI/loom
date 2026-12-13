@@ -55,3 +55,9 @@ jobs:
         working-directory: loom
         # The same command as `just clippy`, on the pinned toolchain: warnings are errors.
         run: cargo +'${{ steps.pins.outputs.toolchain }}' clippy --all-targets --all-features --locked -- -D warnings
+      - name: Private task graph contracts
+        working-directory: loom/tools/grounded-task
+        run: |
+          cargo +'${{ steps.pins.outputs.toolchain }}' fmt --check
+          cargo +'${{ steps.pins.outputs.toolchain }}' test --locked
+          cargo +'${{ steps.pins.outputs.toolchain }}' clippy --all-targets --locked -- -D warnings

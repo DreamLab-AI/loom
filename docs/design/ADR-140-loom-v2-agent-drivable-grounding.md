@@ -638,3 +638,41 @@ P0 is in service: the façade exposes `/mcp` with `loom.manifest/browse/resolve/
 The ADR-140 planning-cycle rule (§ priority) has the pilot start only after the current cycle exits. The operator decided on 2026-10-13 to run it now as a small directional pilot. This note records that decision; no further rationale is asserted.
 
 Result (40 questions, arm 3 against arm 4 through the one door, preregistered as `bench/p1-pilot/PREREGISTRATION.md`, full write-up in `docs/research/p1-pilot/RESULT.md`): arm 4 used 4 to 7 times arm 3's tokens on lookup and cross questions and about twice on path questions; quality tied on lookup (0.93 against 0.94) and on cross (1.00 both, a ceiling that separates nothing), and arm 4 led on path questions (0.90 against 0.50, clustered CI [+0.06, +0.67]) with two stated caveats, gold derived from the tool under test and arm 3 truncation on 6 of 10 path answers. The pooled difference (+0.11) has a CI that includes zero. This is not PRD-028's powered design. Status stays Proposed; P2 is not gated by an effect size.
+
+## 2026-12-13 amendment — private analytical tasks
+
+The [OGDA paper](https://arxiv.org/abs/2611.12114) and its
+[Ossie implementation](https://github.com/HKUST-KnowComp/OGDA/tree/main/ogda-ossie-adapted)
+separate task-independent construction from grounded action. Adopt their
+dependency tracking at the consumer boundary. The Ontomark generation remains
+authoritative. Rebuilding its schema from episode text would confuse a mention
+with an ontological assertion.
+
+The first implementation is [grounded-task](../../tools/grounded-task/README.md),
+a standalone Rust consumer of a local versioned bundle. This implements a
+bounded subset of D4–D5. It leaves the façade, remote tools, writer authority
+and the proposed status of the broader ADR unchanged.
+
+1. Resolve exactly one label and pin both version IRI and bundle digest before
+   reading evidence. Preserve separate identities for the concept, episode,
+   assertion fingerprint, and run-local computation. Never store an inferred
+   link back into the ontology.
+2. Treat imported bindings as proposals. The caller supplies a concept IRI
+   and source locator. A separate deterministic check enforces the record
+   schema, exact IRI membership for selected rows and input limits. Episode
+   joins also check recording identity. Human review decides semantic fit.
+3. Emit the executed dependencies, including a bounded count and answer.
+   Every input edge points to an earlier node. Preserve even negative scans in
+   the read manifest. A lexical candidate does not establish entailment.
+4. Keep reports in the principal's private workspace. VisionClaw ADR-2127
+   governs interpretation. Reuse only a data-only Procedure checked under
+   visionGraph ADR-VG-013 with an independently pinned review digest.
+   Recheck current eligibility on replay. Revocation takes priority over
+   reproducing a historical answer.
+5. Measure citation location and replay separately from answer accuracy.
+   The first comparison is in the tool README. Wider use requires reviewed
+   answers and measurements of unsupported claims, context, latency and cost.
+
+This approach avoids a second ontology store and arbitrary model-generated
+execution. A remote probe would require its own authorisation and visibility
+checks before it could read any private material.
