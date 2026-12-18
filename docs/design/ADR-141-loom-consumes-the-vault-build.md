@@ -73,6 +73,19 @@ agent access estate-wide as **Rust CLI-first, no MCP inside the estate**.
    `loom-client`; `/mcp` remains, and is kept solely as the door for hosts outside the estate,
    which are remote by definition and speak HTTP. A stdio transport serves an agent running beside
    the corpus — exactly the case that now uses the CLI — so it had no remaining consumer.
+
+   > Note 2026-12-18: `loom-client` now carries the six tools as typed calls (`manifest`, `browse`,
+   > `resolve`, `sparql`, `neighbours`, `paths`), so an estate agent reads the corpus through the
+   > crate this item names. On the wire those calls are JSON-RPC to `POST /mcp`, the one route the
+   > façade serves the tools on; callers never build or parse an envelope, and the protocol
+   > shows only as the error code on a refused call (`crates/loom-client/src/tools.rs`). This item retired the stdio transport and MCP host configuration inside the estate,
+   > and both stay retired. One point is open to challenge and is recorded here for that reason:
+   > `LoomClient::tools` hands the façade's tool schemas to an estate agent as OpenAI function
+   > definitions. They are read from the node at run time, so there is still one contract, but the
+   > MCP tool descriptions now reach in-estate models. Plain `/loom/*` routes for the tools would
+   > remove the JSON-RPC detail and were left out as a façade change nobody had asked for.
+   > Reason for the work: `docs/research/kramabench-ontology-arms/` (tools halved agent steps on a
+   > local model).
 > Note 2026-11-20: the clause "refusing a declared `content_digest` that disagrees with the artefact
 > set" no longer holds, deliberately. The marker's `content_digest` is the source-corpus digest `vault
 > build` / `ontomark-compile` computes over the page files (`ontomark/crates/ontomark-compile/src/build/generation.rs:221`),

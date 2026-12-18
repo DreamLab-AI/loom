@@ -28,7 +28,7 @@ services:
       # --- caller tokens and signed attestations (docs/auth-and-signed-attest.md) ---
       # ALL OFF here: with none of these set the node behaves exactly as before.
       # Read that document before enabling any of them; in particular the
-      # generation reloader and loom-client do not send a token yet, and
+      # generation reloader does not send a token yet (loom-client does), and
       # Agentbox must send the token and the signed event first.
       #
       # Caller tokens: every route except GET /health then needs

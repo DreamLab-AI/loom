@@ -381,12 +381,14 @@ afterwards.
   generation. It does not say whether tokens or the roster are on; the start-up
   log does.
 - **No rate limiting.** Failed attempts are not counted or slowed.
-- **The Loom's own tools do not send a token yet.**
+- **The generation reloader does not send a token yet.**
   `reload_published_generation` proves a reload by calling
-  `GET /loom/generation`, and `loom-client` calls the read routes; neither sends
-  `Authorization`. With tokens on, the reloader's probe gets `401` and the
-  reload is reported as unproved. Give those tools a token before turning
-  tokens on for a node that uses them. The same goes for the live contract
+  `GET /loom/generation` without `Authorization`. With tokens on, its probe
+  gets `401` and the reload is reported as unproved. Give it a token before
+  turning tokens on for a node that uses it. `loom-client` does send one
+  (2026-12-18): `LoomClientBuilder::bearer_token`, or `LOOM_AUTH_TOKEN` read by
+  `LoomClient::from_env`. `loom-bench` builds its client without a token and
+  still needs an open node. The same goes for the live contract
   test (`tests/contract_live.rs`, pointed at a node with `LOOM_URL`). The
   dream-cycle checkers (`confidence-check`, `graph-check`, `generation-check`)
   read only `/health` and are unaffected.

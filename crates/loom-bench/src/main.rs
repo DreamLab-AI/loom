@@ -15,6 +15,7 @@ use loom_bench::{
     bootstrap_ci, directions, mean_delta, median, recall, Paired, Question, QuestionOutcome, Rng,
     RunRecord,
 };
+use loom_client::{LoomClient, ToolSet};
 use serde_json::{json, Value};
 
 const DEFAULT_BASE: &str = "http://192.168.2.132:8084";
@@ -53,25 +54,20 @@ async fn generation(h: &reqwest::Client, base: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("no generation id"))
 }
 
-/// Call an `/mcp` tool and return its structured result.
+/// The Loom client for `base`, sharing this run's HTTP pool. One attempt: a
+/// retried call would be an unrecorded turn in a cost comparison.
+fn loom(h: &reqwest::Client, base: &str) -> LoomClient {
+    LoomClient::builder(base)
+        .http_client(h.clone())
+        // The run's own HTTP timeout governs, as it did before the client.
+        .tool_timeout(Duration::from_secs(900))
+        .max_attempts(1)
+        .build()
+}
+
+/// Call an ontology tool by its wire name and return its structured result.
 async fn mcp(h: &reqwest::Client, base: &str, tool: &str, arguments: Value) -> Result<Value> {
-    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":arguments}});
-    let v: Value = h
-        .post(format!("{base}/mcp"))
-        .json(&body)
-        .send()
-        .await?
-        .json()
-        .await?;
-    let res = v.get("result").ok_or_else(|| anyhow!("mcp error: {v}"))?;
-    if let Some(r) = res.pointer("/structuredContent/result") {
-        return Ok(r.clone());
-    }
-    let text = res
-        .pointer("/content/0/text")
-        .and_then(Value::as_str)
-        .unwrap_or("{}");
-    Ok(serde_json::from_str(text).unwrap_or(Value::Null))
+    Ok(loom(h, base).call_tool(tool, arguments).await?.result)
 }
 
 fn iri(s: &str) -> String {
@@ -375,7 +371,7 @@ async fn arm4(
     prompt: &str,
     max_tokens: u64,
     cap: u32,
-    tools: &Value,
+    tools: &ToolSet,
 ) -> ArmOut {
     let mut o = ArmOut {
         answer: String::new(),
@@ -392,8 +388,10 @@ async fn arm4(
         json!({"role":"system","content":SYSTEM_ARM4}),
         json!({"role":"user","content":prompt}),
     ];
+    let definitions = tools.definitions();
+    let client = loom(h, base);
     loop {
-        let body = json!({"model": model, "messages": messages, "tools": tools, "max_tokens": max_tokens, "temperature": 0, "loom_options":{"scaffold": false}});
+        let body = json!({"model": model, "messages": messages, "tools": definitions, "max_tokens": max_tokens, "temperature": 0, "loom_options":{"scaffold": false}});
         let v = match chat(h, base, &body).await {
             Ok(v) => v,
             Err(e) => {
@@ -432,15 +430,14 @@ async fn arm4(
             let name = c
                 .pointer("/function/name")
                 .and_then(Value::as_str)
-                .unwrap_or_default()
-                .replacen('_', ".", 1);
+                .unwrap_or_default();
             let args: Value = c
                 .pointer("/function/arguments")
                 .and_then(Value::as_str)
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_else(|| json!({}));
-            let text = match mcp(h, base, &name, args).await {
-                Ok(r) => r.to_string(),
+            let text = match client.call_function(tools, name, args).await {
+                Ok(answer) => answer.result.to_string(),
                 Err(e) => format!("{{\"error\":\"{e}\"}}"),
             };
             messages.push(json!({"role":"tool","tool_call_id": c.get("id").cloned().unwrap_or(Value::Null),"content": text}));
@@ -470,15 +467,7 @@ async fn cmd_run(args: &[String]) -> Result<()> {
         .filter_map(|l| serde_json::from_str::<RunRecord>(l).ok())
         .map(|r| (r.id, r.arm))
         .collect();
-    let listed: Value = h
-        .post(format!("{base}/mcp"))
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}))
-        .send()
-        .await?
-        .json()
-        .await?;
-    let tools: Value = listed.pointer("/result/tools").and_then(Value::as_array).context("tools/list")?.iter()
-        .map(|t| json!({"type":"function","function":{"name": t["name"].as_str().unwrap_or_default().replacen('.', "_", 1),"description": t["description"],"parameters": t["inputSchema"]}})).collect();
+    let tools = loom(&h, &base).tools().await.context("tools/list")?;
     let pinned = generation(&h, &base).await?;
     eprintln!("pinned generation {pinned}");
     let mut rng = Rng::new(seed);

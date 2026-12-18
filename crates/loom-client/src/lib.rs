@@ -69,6 +69,32 @@
 //!   façade becomes a plain proxy for that request, and you still hold the
 //!   stable door rather than reaching around it to the model's own port.
 //!
+//! # Asking the ontology directly
+//!
+//! `chat` lets the façade choose what to inject. The [ontology tools](crate::LoomClient::browse)
+//! are the other way in: [`LoomClient::browse`] finds addresses,
+//! [`LoomClient::resolve`] reads them through the same gate, and
+//! [`LoomClient::sparql`], [`LoomClient::neighbours`] and [`LoomClient::paths`]
+//! query the reasoned graph. Every answer carries a [`Grounding`].
+//!
+//! To let a model drive them, fetch the contract with [`LoomClient::tools`],
+//! pass [`ToolSet::definitions`] as the chat request's `tools`, and answer each
+//! of the model's tool calls with [`LoomClient::run_tool_call`].
+//!
+//! ```no_run
+//! # async fn demo() -> Result<(), loom_client::Error> {
+//! use loom_client::{BrowseKind, LoomClient};
+//!
+//! let client = LoomClient::from_env();
+//! let found = client.browse("confidence gate", BrowseKind::Any, Some(5)).await?;
+//! let first = found.result["candidates"][0]["iri"].as_str().unwrap_or_default();
+//! let read = client.resolve(&[first]).await?;
+//! if read.grounding.corpus_backed {
+//!     println!("{}", read.result["block"]);
+//! }
+//! # Ok(()) }
+//! ```
+//!
 //! # Failure handling
 //!
 //! [`LoomClient::chat`] retries a truncated answer on a doubled budget and a
@@ -84,12 +110,17 @@ mod error;
 mod request;
 mod response;
 mod tokens;
+mod tools;
 
 pub use client::{
     resolve_base, LoomClient, LoomClientBuilder, DEFAULT_MAX_ATTEMPTS, DEFAULT_RETRY_BACKOFF,
-    DEFAULT_TIMEOUT,
+    DEFAULT_TIMEOUT, DEFAULT_TOOL_TIMEOUT,
 };
 pub use error::{Error, Result};
 pub use request::{ChatRequest, LoomOptions, Message};
 pub use response::{ChatOutcome, ServedMode, Usage};
 pub use tokens::{apply_token_floor, raise_integer_token_floor, DEFAULT_MIN_MAX_TOKENS};
+pub use tools::{
+    BrowseKind, Grounding, ToolAnswer, ToolSet, ToolSpec, TOOL_INVALID_ARGUMENTS,
+    TOOL_RETRIEVAL_FAILED, TOOL_UNKNOWN,
+};

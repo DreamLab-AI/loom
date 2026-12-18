@@ -1,6 +1,8 @@
 [package]
 name = "loom-client"
-version.workspace = true
+# Versioned apart from the workspace: this crate is published, and 0.1.1 adds
+# the ontology tools and the caller token to the 0.1.0 on crates.io.
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
