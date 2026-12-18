@@ -428,6 +428,47 @@ pub struct ScaffoldIndex {
 
 ### 5.3 `match_` scoring (identical weights, ported constant-for-constant)
 
+> **Erratum E (2026-12-18) — alias matching, a deliberate divergence from the Python matcher.**
+> An n-gram that names no title and no slug may now name a class by one of its aliases, at
+> `EXACT_TITLE_WEIGHT` per word (`crates/loom-scaffold/src/match_.rs`, maps built in
+> `src/index.rs`). Aliases come from the scaffold index's `al` key, an extension of the
+> scaffold-v1 envelope that ontomark emits from page `aliases` frontmatter.
+>
+> - **Parity is conditional, not withdrawn.** An index with no `al` key scores bit-for-bit as the
+>   port did; the byte-golden fixture has none and its tests are unchanged. Every index served
+>   before the producer emits `al` is in that case.
+> - **Rules.** A class's own title or slug always outranks another class's alias; among aliases
+>   the first class in index order wins. One-word aliases shorter than 4 characters are not
+>   matched, except all-capitals acronyms of 2 to 5 characters, which match only as written
+>   (`IT` is not "it") and once per prompt. Aliases longer than `MAX_NGRAM` words cannot match.
+>   Aliases earn no word-overlap or substring credit. Every listed alias is either held or
+>   counted (`ScaffoldIndex::aliases_skipped`): the count covers unmatchable aliases, aliases
+>   equal to a class name, and repeats of an alias already held.
+> - **Title and alias credit do not add.** A class's exact-name credit is the larger of what its
+>   title and slug earned and what its aliases earned. On the real corpus an alias often contains
+>   the title ("Latent Diffusion Model" beside "Latent Diffusion"); summing put the shorter class
+>   above the one a prompt named in full. Within the alias side credit accumulates as it does for
+>   titles: two different aliases of one class in a prompt both count.
+> - **Known gap.** A mixed-case short form such as `K8s` is not an acronym under the rule above
+>   and is under 4 characters, so it is skipped; only `K8S` as written matches.
+> - **Known consequences.** A one-word alias hit reaches `STRONG_MATCH_SCORE_DEFAULT` and so unlocks
+>   the full budget, exactly as a one-word title does. The tokeniser is ASCII, so a non-ASCII
+>   alias is reachable only in its slugged form, as a non-ASCII title is.
+> - **Why.** The lexical scaffold stayed silent on 14 of 92 KramaBench tasks
+>   (`docs/research/kramabench-ontology-arms/`), where its measured gain sat on the tasks it
+>   fired on. Whether aliases recover those tasks is not measured: that index had no aliases.
+> - **Measured on the corpus (2026-12-18).** visionGraph built with an alias-emitting ontomark
+>   branch: 9,901 classes, 2,951 with aliases, 4,809 aliases listed, 3,989 held and 820 skipped.
+>   For the prompt "How does <alias> affect the analysis?", the aliased class is the top seed for
+>   4,721 of 4,809 with aliases and 1,674 without; 1,570 of those prompts raised no seed at all
+>   before. For the same prompt over every fifth class title (1,981), seeds are identical for
+>   1,834; of the 147 that change, the top seed is the same in 138. This is a retrieval check on
+>   synthetic prompts, not a measure of answer quality.
+> - **Earlier measurements.** Every scaffold number recorded before this date, including the
+>   copy-ceiling paper and `docs/research/companion-routing`, was taken with a matcher that had
+>   no aliases. They stay valid for any index without `al`; a rerun on an index with `al` is a
+>   different instrument and must say so.
+
 ```rust
 // tuning.rs — env-overridable, defaults byte-identical to Python
 pub const MIN_SEED_SCORE: f32     = 2.0;

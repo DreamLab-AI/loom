@@ -434,3 +434,210 @@ fn assemble_block_reports_telemetry() {
     assert_eq!(outcome.effective_budget, 1500);
     assert!(outcome.top_score > 8.0); // strong exact-title hit
 }
+
+// --- aliases -----------------------------------------------------------------
+
+fn alias_index() -> ScaffoldIndex {
+    ScaffoldIndex::from_json_str(
+        r#"{"version":1,"classes":{
+            "potassium":{"t":"Potassium","d":"An alkali metal.","al":["Kalium","K"]},
+            "information-technology":{"t":"Information Technology","al":["IT","Info Tech"]},
+            "low-rank-adaptation":{"t":"Low-Rank Adaptation","al":["LoRA adapters","Go"]},
+            "kalium-salt":{"t":"Kalium Salt"},
+            "node-js":{"t":"Node.js","al":["NodeJS runtime","Potassium","Très bien",
+                "a very long alias of five words"]},
+            "info-tech":{"t":"Info Tech Limited","al":["Kalium"]}
+        }}"#,
+    )
+    .expect("alias fixture parses")
+}
+
+fn top(idx: &ScaffoldIndex, prompt: &str) -> Option<(String, f64)> {
+    match_seeds(idx, prompt, 4).into_iter().next()
+}
+
+#[test]
+fn an_alias_names_its_class_at_title_weight() {
+    let idx = alias_index();
+    // "kalium" is one word of the title "Kalium Salt" (overlap 1.0, below the
+    // gate) and the whole of an alias of Potassium (8.0).
+    assert_eq!(
+        top(&idx, "how much kalium is in the sample"),
+        Some(("potassium".to_owned(), 8.0))
+    );
+    // A two-word alias earns two words' weight, as a two-word title would.
+    let seeds = match_seeds(&idx, "the lora adapters we trained", 4);
+    assert_eq!(seeds[0], ("low-rank-adaptation".to_owned(), 16.0));
+}
+
+#[test]
+fn an_index_without_aliases_reports_none_and_matches_as_before() {
+    let idx = fixture_index();
+    assert!(!idx.has_aliases());
+    assert_eq!(idx.alias_count(), 0);
+    assert_eq!(idx.aliases_skipped(), 0);
+}
+
+#[test]
+fn stripping_the_alias_key_changes_nothing_but_alias_hits() {
+    // The same classes with and without `al`: every prompt that names no alias
+    // must score identically, seed for seed and bit for bit.
+    let with = alias_index();
+    let without = ScaffoldIndex::from_json_str(
+        r#"{"version":1,"classes":{
+            "potassium":{"t":"Potassium","d":"An alkali metal."},
+            "information-technology":{"t":"Information Technology"},
+            "low-rank-adaptation":{"t":"Low-Rank Adaptation"},
+            "kalium-salt":{"t":"Kalium Salt"},
+            "node-js":{"t":"Node.js"},
+            "info-tech":{"t":"Info Tech Limited"}
+        }}"#,
+    )
+    .unwrap();
+    for prompt in [
+        "potassium levels in information technology",
+        "low rank adaptation of node js",
+        "salt and potassium",
+        "it is time to go",
+        "nothing relevant here at all",
+    ] {
+        assert_eq!(
+            match_seeds(&with, prompt, 8),
+            match_seeds(&without, prompt, 8),
+            "{prompt}"
+        );
+    }
+}
+
+#[test]
+fn an_acronym_alias_matches_only_as_written() {
+    let idx = alias_index();
+    assert_eq!(
+        top(&idx, "who runs IT here"),
+        Some(("information-technology".to_owned(), 8.0))
+    );
+    assert_eq!(top(&idx, "who runs it here"), None);
+    // Repeating the acronym does not multiply the credit.
+    assert_eq!(
+        top(&idx, "IT, IT and more IT"),
+        Some(("information-technology".to_owned(), 8.0))
+    );
+}
+
+#[test]
+fn short_and_single_letter_aliases_never_match() {
+    let idx = alias_index();
+    // "K" is one character; "Go" is a short ordinary word with a lowercase
+    // letter, so it is neither an acronym nor long enough.
+    assert_eq!(top(&idx, "vitamin K and a K value"), None);
+    assert_eq!(top(&idx, "go and Go again"), None);
+}
+
+#[test]
+fn a_class_name_outranks_another_classes_alias() {
+    let idx = alias_index();
+    // node-js lists "Potassium" as an alias; the class Potassium keeps its name.
+    let seeds = match_seeds(&idx, "potassium", 4);
+    assert_eq!(seeds[0].0, "potassium");
+    assert!(seeds.iter().all(|(slug, _)| slug != "node-js"));
+    // "Info Tech" is an alias of Information Technology and also the slug of
+    // another class: the slug wins the n-gram.
+    let seeds = match_seeds(&idx, "the info tech budget", 4);
+    assert_eq!(seeds[0].0, "info-tech");
+}
+
+#[test]
+fn the_first_class_keeps_a_contested_alias() {
+    let idx = alias_index();
+    // Both potassium and info-tech list "Kalium"; potassium is first in the index.
+    assert_eq!(
+        top(&idx, "kalium").map(|(slug, _)| slug).as_deref(),
+        Some("potassium")
+    );
+}
+
+#[test]
+fn unmatchable_aliases_are_counted_not_dropped_silently() {
+    let idx = alias_index();
+    // Matchable: Kalium, LoRA adapters, NodeJS runtime, the acronym IT, and
+    // "Très bien", which slugs to "tr-s-bien" because the tokeniser is ASCII.
+    // A prompt would have to be mangled the same way to reach it, which is the
+    // tokeniser's existing limit for titles too.
+    assert_eq!(idx.alias_count(), 5);
+    assert!(idx.by_alias("tr-s-bien").is_some());
+    // Skipped: K, Info Tech (another class's slug), Go, Potassium (another
+    // class's title), the five-word alias and the contested Kalium.
+    assert_eq!(idx.aliases_skipped(), 6);
+}
+
+#[test]
+fn every_listed_alias_is_either_held_or_counted() {
+    let idx = ScaffoldIndex::from_json_str(
+        r#"{"version":1,"classes":{
+            "ai":{"t":"AI"},
+            "machine-intelligence":{"t":"Machine Intelligence",
+                "al":["AI","MI","Thinking Machines","thinking-machines"]},
+            "motor-insurance":{"t":"Motor Insurance","al":["MI","Motor Cover"]}
+        }}"#,
+    )
+    .expect("fixture parses");
+    // Held: MI (first class wins), Thinking Machines, Motor Cover.
+    assert_eq!(idx.alias_count(), 3);
+    // Counted: the acronym AI (another class's title), the second MI, and the
+    // respelling that slugs to an alias the same class already holds.
+    assert_eq!(idx.aliases_skipped(), 3);
+    assert_eq!(idx.by_cased_alias("AI"), None);
+    assert_eq!(idx.by_cased_alias("MI"), Some("machine-intelligence"));
+    // The title keeps its prompt (8 for the name, 2 for the word overlap): the
+    // acronym alias never competes with it.
+    assert_eq!(top(&idx, "what can AI do"), Some(("ai".to_owned(), 10.0)));
+}
+
+#[test]
+fn a_class_is_credited_for_being_named_once() {
+    // Title and alias in one prompt: the larger exact-name credit, not the sum.
+    // 8.0 for being named, then the title's own overlap (2.0) and substring
+    // (0.75) credit — exactly what the title alone earns.
+    let idx = alias_index();
+    assert_eq!(
+        top(&idx, "potassium, also called kalium"),
+        top(&idx, "potassium, also called something")
+    );
+    assert_eq!(
+        top(&idx, "potassium, also called kalium"),
+        Some(("potassium".to_owned(), 10.75))
+    );
+}
+
+#[test]
+fn an_alias_that_contains_the_title_does_not_outrank_a_longer_exact_title() {
+    // The case measured on the real corpus: "Latent Diffusion Model" is an
+    // alias of Latent Diffusion and a prefix of another class's title. Paying
+    // the short class for its title AND its alias put it above the class the
+    // prompt names in full.
+    let idx = ScaffoldIndex::from_json_str(
+        r#"{"version":1,"classes":{
+            "latent-diffusion":{"t":"Latent Diffusion","al":["Latent Diffusion Model"]},
+            "latent-diffusion-model-training":{"t":"Latent Diffusion Model Training"}
+        }}"#,
+    )
+    .unwrap();
+    let seeds = match_seeds(&idx, "latent diffusion model training", 4);
+    assert_eq!(seeds[0].0, "latent-diffusion-model-training");
+    assert_eq!(seeds[1].0, "latent-diffusion");
+    // The alias (three words, 24.0) replaces the title's 16.0; it does not add.
+    let alone = match_seeds(&idx, "latent diffusion model", 4);
+    assert_eq!(alone[0].0, "latent-diffusion");
+    assert!(alone[0].1 < 16.0 + 24.0, "{alone:?}");
+}
+
+#[test]
+fn an_alias_inside_a_matched_title_still_counts() {
+    // "Kalium Salt" is a title, and "kalium" alone is an alias of Potassium.
+    // Sub-phrases of a matched title have always been tried against other
+    // titles; aliases follow the same rule, and this pins it.
+    let idx = alias_index();
+    let seeds = match_seeds(&idx, "kalium salt", 4);
+    assert_eq!(seeds[0].0, "kalium-salt");
+    assert_eq!(seeds[1], ("potassium".to_owned(), 8.0));
+}
