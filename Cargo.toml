@@ -36,7 +36,7 @@ pedantic = { level = "warn", priority = -1 }
 
 # One place for versions; every crate uses `x = { workspace = true }`.
 [workspace.dependencies]
-tokio       = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "time"] }
+tokio       = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "signal", "fs", "time", "sync"] }
 axum        = { version = "0.7",  features = ["json", "http1"] }
 tower       = { version = "0.5",  features = ["timeout", "limit"] }
 tower-http  = { version = "0.6",  features = ["trace", "cors", "limit"] }
@@ -47,8 +47,14 @@ anyhow      = "1"
 tracing     = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 reqwest     = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-oxigraph    = "0.4"
+# In-memory store only: no RocksDB, no HTTP client (so SERVICE cannot fetch).
+# 0.5 is the first line whose evaluator takes a cancellation token.
+oxigraph    = { version = "0.5.14", default-features = false }
+# The algebra oxigraph parses into; read by the Loom's cross-product guard.
+# Keep on the version oxigraph resolves to.
+spargebra   = "0.4.9"
 regex       = "1.10"
+regex-syntax = "0.8"
 sha2        = "0.10"
 async-trait = "0.1"
 tokio-postgres = "0.7"

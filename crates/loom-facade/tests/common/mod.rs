@@ -29,7 +29,7 @@ use loom_domain::{
 use loom_facade::bundle::LoadedBundle;
 use loom_facade::state::AppState;
 use loom_facade::{build_router, Config};
-use loom_graph_oxigraph::OxigraphStore;
+use loom_graph_oxigraph::{OxigraphStore, QueryLimits};
 use loom_scaffold::policy::InjectionPolicy;
 use loom_scaffold::LexicalRetriever;
 
@@ -194,6 +194,7 @@ pub struct TestEnvBuilder {
     security: Option<loom_facade::Security>,
     auth_tokens_file: Option<String>,
     attest_signers: Option<String>,
+    graph_limits: Option<QueryLimits>,
 }
 
 impl TestEnvBuilder {
@@ -220,6 +221,7 @@ impl TestEnvBuilder {
             security: None,
             auth_tokens_file: None,
             attest_signers: None,
+            graph_limits: None,
         }
     }
 
@@ -306,6 +308,13 @@ impl TestEnvBuilder {
     pub fn with_thinking(mut self, no_think: bool, think_floor: u64) -> Self {
         self.backend_no_think = no_think;
         self.think_token_floor = think_floor;
+        self
+    }
+
+    /// Bound the graph store's queries explicitly instead of from the
+    /// environment (deadline, slots, row limits).
+    pub fn with_graph_limits(mut self, limits: QueryLimits) -> Self {
+        self.graph_limits = Some(limits);
         self
     }
 
@@ -406,7 +415,10 @@ impl TestEnvBuilder {
             ..Config::default()
         };
 
-        let graph = OxigraphStore::load(&data_dir);
+        let graph = match self.graph_limits {
+            Some(limits) => OxigraphStore::load_with_limits(&data_dir, limits),
+            None => OxigraphStore::load(&data_dir),
+        };
         let embedder = StubEmbed {
             fail: self.embed_fail,
         };

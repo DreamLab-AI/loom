@@ -14,6 +14,15 @@ pub enum LoomError {
     #[error("bad sparql: {0}")]
     BadQuery(String), // 400
 
+    /// A SPARQL query ran past its deadline and was stopped.
+    #[error("sparql query timed out: {0}")]
+    QueryTimeout(String), // 504
+
+    /// Every SPARQL slot stayed occupied for the whole deadline; the query
+    /// never started.
+    #[error("sparql capacity exhausted: {0}")]
+    QueryBusy(String), // 503
+
     #[error("semantic index not ready: {0}")]
     SemanticUnready(String), // fail-open → lexical
 

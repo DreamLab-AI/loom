@@ -13,7 +13,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use loom_domain::GraphStore;
-use loom_graph_oxigraph::OxigraphStore;
+use loom_graph_oxigraph::{OxigraphStore, QueryLimits};
 
 const ONTOLOGY_TTL: &str = "\
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -201,4 +201,83 @@ async fn real_data_smoke() {
         !hits.is_empty(),
         "'protocol' should return label hits over real data"
     );
+}
+
+/// On the real closure, an expensive query is stopped at its deadline and its
+/// slot comes back. Prints how long each shape takes to let go. Ignored by
+/// default for the same reason as the smoke test. `LOOM_TEST_TIMEOUT_MS`
+/// overrides the 500 ms deadline, to measure at the production default.
+#[tokio::test]
+#[ignore = "requires app/data/ontology*.ttl (282k triples)"]
+async fn real_data_expensive_query_is_stopped() {
+    let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../app/data");
+    if !data_dir.join("ontology.ttl").exists() {
+        eprintln!("skipping: {} has no ontology.ttl", data_dir.display());
+        return;
+    }
+    let timeout_ms = std::env::var("LOOM_TEST_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
+    let timeout = std::time::Duration::from_millis(timeout_ms);
+    let store = OxigraphStore::load_with_limits(
+        &data_dir,
+        QueryLimits {
+            timeout,
+            max_concurrent: 1,
+            ..QueryLimits::default()
+        },
+    );
+    // (query, whether its slot must come back promptly)
+    for (expensive, must_release) in [
+        (
+            "SELECT (COUNT(*) AS ?n) WHERE { ?a ?b ?c . ?d ?e ?f }",
+            true,
+        ),
+        (
+            "SELECT (COUNT(*) AS ?n) WHERE { ?a ?p ?x . ?b ?q ?x . ?c ?r ?x }",
+            true,
+        ),
+        // The known gap: a sort under way cannot be stopped, so this one only
+        // has to answer its caller on time. Last, because it may keep the slot.
+        (
+            "SELECT ?a ?d WHERE { ?a ?b ?c . ?d ?e ?f } ORDER BY ?c ?f",
+            false,
+        ),
+    ] {
+        let started = std::time::Instant::now();
+        let err = store.query(expensive).await.unwrap_err();
+        assert!(
+            matches!(err, loom_domain::LoomError::QueryTimeout(_)),
+            "{expensive}: got {err:?}"
+        );
+        let answered = started.elapsed();
+        assert!(
+            answered < timeout + std::time::Duration::from_secs(1),
+            "{expensive}: the caller waited {answered:?}"
+        );
+        // The one slot comes back when the evaluation has really stopped.
+        let patience = std::time::Duration::from_secs(if must_release { 5 } else { 60 });
+        let mut released = None;
+        while started.elapsed() < answered + patience {
+            if store.query("ASK { ?s ?p ?o }").await.is_ok() {
+                released = Some(started.elapsed());
+                break;
+            }
+        }
+        if let Some(at) = released {
+            eprintln!(
+                "{expensive}: caller answered at {answered:?}, slot free {:?} later",
+                at.saturating_sub(answered)
+            );
+        } else {
+            assert!(
+                !must_release,
+                "{expensive}: slot not released in {patience:?}"
+            );
+            eprintln!(
+                "{expensive}: caller answered at {answered:?}, slot still held {patience:?} later"
+            );
+        }
+    }
 }

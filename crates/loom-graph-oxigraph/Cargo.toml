@@ -11,8 +11,11 @@ description = "GraphStore adapter over native oxigraph: read-only clamped SPARQL
 [dependencies]
 loom-domain = { path = "../loom-domain" }
 oxigraph = { workspace = true }
+spargebra = { workspace = true }
 regex = { workspace = true }
+regex-syntax = { workspace = true }
 async-trait = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }
