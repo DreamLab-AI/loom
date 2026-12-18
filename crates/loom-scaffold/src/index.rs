@@ -45,6 +45,62 @@ pub struct ScaffoldIndex {
     title_len: IndexMap<String, usize>,
     /// slug list in insertion order (the substring scan iterates this).
     slugs: Vec<String>,
+    /// slugified-alias -> slug, for aliases matched without regard to case.
+    /// Never holds a key that is a class slug or a slugified title: a class's
+    /// own name outranks another class's alias.
+    by_alias: IndexMap<String, String>,
+    /// exact alias text -> slug, for short all-capitals aliases, which match
+    /// only as written (`IT` is not the word "it").
+    by_cased_alias: IndexMap<String, String>,
+    /// Aliases the producer listed that can never match: see
+    /// [`ScaffoldIndex::aliases_skipped`].
+    aliases_skipped: usize,
+}
+
+/// The scaffold-v1 key a producer lists a class's aliases under. Read from
+/// [`ClassEntry::extensions`], which is where a key the pinned producer crate
+/// does not type arrives.
+pub const ALIAS_KEY: &str = "al";
+
+/// The longest alias, in characters, that is treated as an acronym.
+pub const CASED_ALIAS_MAX_CHARS: usize = 5;
+
+/// The shortest one-word alias matched without regard to case. Shorter ones
+/// (`go`, `act`) are ordinary words far more often than they are names.
+pub const MIN_ONE_WORD_ALIAS_CHARS: usize = 4;
+
+/// A class's aliases, in producer order. Absent, empty and non-string entries
+/// yield nothing.
+fn aliases_of(entry: &ClassEntry) -> impl Iterator<Item = &str> {
+    entry
+        .extensions
+        .get(ALIAS_KEY)
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+}
+
+/// Whether an alias matches only as written: one token of two to
+/// [`CASED_ALIAS_MAX_CHARS`] ASCII letters or digits with a capital and no
+/// lowercase letter. `IT`, `K8S` and `LLM` qualify; `LoRa`, `it` and `K` do not.
+fn is_cased_alias(alias: &str) -> bool {
+    let n = alias.chars().count();
+    (2..=CASED_ALIAS_MAX_CHARS).contains(&n)
+        && alias.chars().all(|c| c.is_ascii_alphanumeric())
+        && alias.chars().any(|c| c.is_ascii_uppercase())
+        && !alias.chars().any(|c| c.is_ascii_lowercase())
+}
+
+/// Every `[A-Za-z0-9]+` run of `s`, case preserved: the tokens a cased alias
+/// is compared with.
+#[must_use]
+pub fn find_cased_words(s: &str) -> Vec<&str> {
+    s.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
 }
 
 // --- shared regexes (compiled once) -----------------------------------------
@@ -183,6 +239,55 @@ impl ScaffoldIndex {
             }
         }
 
+        // Aliases, in a second pass so that every title is already claimed. An
+        // alias never displaces a title or a slug, and among aliases the first
+        // class in index order wins — the vault forbids the collision, so this
+        // only decides what a malformed corpus does, deterministically.
+        let mut by_alias: IndexMap<String, String> = IndexMap::new();
+        let mut by_cased_alias: IndexMap<String, String> = IndexMap::new();
+        let mut aliases_skipped = 0usize;
+        for (slug, entry) in &classes {
+            for alias in aliases_of(entry) {
+                if is_cased_alias(alias) {
+                    // One ASCII token, so its lower case is its slug. Skipped
+                    // when that is a class name (step 1 of the matcher already
+                    // credits it) or when the acronym is already held.
+                    let lower = alias.to_ascii_lowercase();
+                    if by_title.contains_key(&lower)
+                        || classes.contains_key(&lower)
+                        || by_cased_alias.contains_key(alias)
+                    {
+                        aliases_skipped += 1;
+                    } else {
+                        by_cased_alias.insert(alias.to_owned(), slug.clone());
+                    }
+                    continue;
+                }
+                let key = slugify(alias);
+                let words = key.split('-').count();
+                // Unmatchable or unsafe: nothing left after slugging (a
+                // non-ASCII alias), a short single word, or a phrase longer
+                // than the matcher's longest n-gram.
+                let too_short = words == 1 && key.chars().count() < MIN_ONE_WORD_ALIAS_CHARS;
+                if key.is_empty() || too_short || words > crate::tuning::MAX_NGRAM {
+                    aliases_skipped += 1;
+                    continue;
+                }
+                // A class name, or an alias already held (by an earlier class
+                // or by this one under another spelling): slugging can collide
+                // where the vault's raw comparison did not ("Node.js",
+                // "node-js").
+                if by_title.contains_key(&key)
+                    || classes.contains_key(&key)
+                    || by_alias.contains_key(&key)
+                {
+                    aliases_skipped += 1;
+                    continue;
+                }
+                by_alias.insert(key, slug.clone());
+            }
+        }
+
         Ok(Self {
             generated: raw.generated,
             classes,
@@ -190,6 +295,9 @@ impl ScaffoldIndex {
             inverted,
             title_len,
             slugs,
+            by_alias,
+            by_cased_alias,
+            aliases_skipped,
         })
     }
 
@@ -204,6 +312,46 @@ impl ScaffoldIndex {
     #[must_use]
     pub fn by_title(&self, key: &str) -> Option<&str> {
         self.by_title.get(key).map(String::as_str)
+    }
+
+    /// The class a slugified n-gram names by alias, when it is not itself a
+    /// title or a slug.
+    #[must_use]
+    pub fn by_alias(&self, key: &str) -> Option<&str> {
+        self.by_alias.get(key).map(String::as_str)
+    }
+
+    /// The class a token names by an acronym alias, compared as written.
+    #[must_use]
+    pub fn by_cased_alias(&self, token: &str) -> Option<&str> {
+        self.by_cased_alias.get(token).map(String::as_str)
+    }
+
+    /// Whether the index carries any alias at all. False for every index built
+    /// before the producer listed them, where matching is unchanged.
+    #[must_use]
+    pub fn has_aliases(&self) -> bool {
+        !self.by_alias.is_empty() || !self.by_cased_alias.is_empty()
+    }
+
+    /// Aliases the producer listed that this index does not hold: empty
+    /// after slugging, a single word under [`MIN_ONE_WORD_ALIAS_CHARS`], longer
+    /// than the matcher's longest n-gram, equal to a class name (its own
+    /// class's included, which the title already matches), or a repeat of an
+    /// alias already held. Every listed alias is either held or counted here,
+    /// so `alias_count() + aliases_skipped()` is the number listed.
+    ///
+    /// A mixed-case short form such as `K8s` falls under the short-word rule
+    /// and is skipped; only the all-capitals spelling `K8S` is an acronym.
+    #[must_use]
+    pub fn aliases_skipped(&self) -> usize {
+        self.aliases_skipped
+    }
+
+    /// How many aliases are matchable, counting both kinds.
+    #[must_use]
+    pub fn alias_count(&self) -> usize {
+        self.by_alias.len() + self.by_cased_alias.len()
     }
 
     #[must_use]

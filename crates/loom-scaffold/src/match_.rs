@@ -2,11 +2,24 @@
 //! overlap + slug-substring bonus, then the `(-score, -quality, slug)` tri-key
 //! sort. Ported branch-for-branch from `ScaffoldIndex.match`. Scores accumulate
 //! in `f64` (Python float) so the ordering is bit-identical.
+//!
+//! One step is not in the Python original: an n-gram that names no title and
+//! no slug may name a class by one of its ALIASES, at the weight of an exact
+//! title. It runs only for an index whose producer listed aliases (the `al`
+//! key), so an index without them scores exactly as the port did. Aliases
+//! earn no word-overlap and no substring credit: a synonym is a name, and half
+//! a name is not evidence. Title credit and alias credit do not add: a class's
+//! exact-name credit is the larger of what its title and slug earned and what
+//! its aliases earned, because an alias often contains the title ("Latent
+//! Diffusion Model" beside "Latent Diffusion") and the same words would
+//! otherwise be paid for twice. Within each side credit still accumulates as
+//! it does for titles: two different aliases of one class in a prompt, or one
+//! phrase alias used twice, both count. An acronym counts once per prompt.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::index::{find_words, ScaffoldIndex};
+use crate::index::{find_cased_words, find_words, ScaffoldIndex};
 use crate::tuning::{
     EXACT_TITLE_WEIGHT, MAX_NGRAM, MIN_SEED_SCORE, OVERLAP_WEIGHT, STOPWORDS, SUBSTRING_MIN_LEN,
     SUBSTRING_WEIGHT,
@@ -31,6 +44,12 @@ pub fn match_seeds(idx: &ScaffoldIndex, prompt: &str, max_seeds: usize) -> Vec<(
         .collect();
 
     let mut scores: HashMap<String, f64> = HashMap::new();
+    // Exact-name credit earned through a title or slug, and through an alias,
+    // kept apart so the two can be reconciled after step 1. Both stay empty
+    // for an index without aliases.
+    let track = idx.has_aliases();
+    let mut named_by_title: HashMap<String, f64> = HashMap::new();
+    let mut named_by_alias: HashMap<String, f64> = HashMap::new();
 
     // 1. Exact title / slug match on n-grams of the raw word sequence.
     let n_words = raw_words.len();
@@ -47,9 +66,39 @@ pub fn match_seeds(idx: &ScaffoldIndex, prompt: &str, max_seeds: usize) -> Vec<(
                 None if idx.contains(&gs) => Some(gs.clone()),
                 None => None,
             };
+            let credit = EXACT_TITLE_WEIGHT * (n as f64);
             if let Some(slug) = slug {
-                *scores.entry(slug).or_insert(0.0) += EXACT_TITLE_WEIGHT * (n as f64);
+                if track {
+                    *named_by_title.entry(slug.clone()).or_insert(0.0) += credit;
+                }
+                *scores.entry(slug).or_insert(0.0) += credit;
+            } else if let Some(slug) = idx.by_alias(&gs) {
+                // Reached only when the n-gram is neither a title nor a slug.
+                *named_by_alias.entry(slug.to_owned()).or_insert(0.0) += credit;
             }
+        }
+    }
+
+    // 1b. Acronym aliases, compared as written and counted once per token:
+    //     `IT` names a class, the word "it" does not.
+    if track {
+        let cased: HashSet<&str> = find_cased_words(prompt).into_iter().collect();
+        for token in cased {
+            // The index holds no acronym that is also a title or a slug, so
+            // step 1 cannot have credited this token already.
+            if let Some(slug) = idx.by_cased_alias(token) {
+                *named_by_alias.entry(slug.to_owned()).or_insert(0.0) += EXACT_TITLE_WEIGHT;
+            }
+        }
+    }
+
+    // 1c. Reconcile: a class named by alias gains only what its aliases earned
+    //     beyond its own title and slug, so its exact-name credit is the larger
+    //     of the two.
+    for (slug, by_alias) in named_by_alias {
+        let by_title = named_by_title.get(&slug).copied().unwrap_or(0.0);
+        if by_alias > by_title {
+            *scores.entry(slug).or_insert(0.0) += by_alias - by_title;
         }
     }
 
