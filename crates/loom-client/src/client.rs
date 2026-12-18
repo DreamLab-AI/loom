@@ -14,6 +14,10 @@ use crate::tokens::{apply_token_floor, DEFAULT_MIN_MAX_TOKENS};
 /// minutes; 180s was producing spurious read timeouts in production.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// Default timeout for an ontology tool call. A tool call is a lookup, not a
+/// generation, so it is given far less than a grounded chat.
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Default attempt ceiling, counting the first try.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 
@@ -25,7 +29,7 @@ pub const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_secs(2);
 const NO_GENERATION_MARKER: &str = "no model generation was performed";
 
 /// Bytes of an error body kept for logging.
-const ERROR_BODY_LIMIT: usize = 500;
+pub(crate) const ERROR_BODY_LIMIT: usize = 500;
 
 /// A client bound to one façade base URL.
 ///
@@ -49,12 +53,25 @@ const ERROR_BODY_LIMIT: usize = 500;
 /// ```
 #[derive(Clone, Debug)]
 pub struct LoomClient {
-    http: reqwest::Client,
-    base: String,
-    timeout: Duration,
+    pub(crate) http: reqwest::Client,
+    pub(crate) base: String,
+    pub(crate) timeout: Duration,
+    pub(crate) tool_timeout: Duration,
     min_max_tokens: u64,
-    max_attempts: u32,
-    retry_backoff: Duration,
+    pub(crate) max_attempts: u32,
+    pub(crate) retry_backoff: Duration,
+    bearer: Option<Secret>,
+}
+
+/// A caller token. Its `Debug` prints a placeholder, so a client that is
+/// logged or panics with `{:?}` never writes the token out.
+#[derive(Clone)]
+struct Secret(String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 /// Builder for [`LoomClient`].
@@ -62,17 +79,29 @@ pub struct LoomClient {
 pub struct LoomClientBuilder {
     base: String,
     timeout: Duration,
+    tool_timeout: Duration,
     min_max_tokens: u64,
     max_attempts: u32,
     retry_backoff: Duration,
     http: Option<reqwest::Client>,
+    bearer: Option<Secret>,
 }
 
 impl LoomClientBuilder {
-    /// Per-request timeout. Default [`DEFAULT_TIMEOUT`].
+    /// Timeout for a chat or models request. Default [`DEFAULT_TIMEOUT`].
+    /// Ontology tool calls have their own: see
+    /// [`tool_timeout`](Self::tool_timeout).
     #[must_use]
     pub fn timeout(mut self, t: Duration) -> Self {
         self.timeout = t;
+        self
+    }
+
+    /// Timeout for one ontology tool call. Default [`DEFAULT_TOOL_TIMEOUT`].
+    /// Raise it for heavy SPARQL against a node whose own limit is higher.
+    #[must_use]
+    pub fn tool_timeout(mut self, t: Duration) -> Self {
+        self.tool_timeout = t;
         self
     }
 
@@ -107,6 +136,19 @@ impl LoomClientBuilder {
         self
     }
 
+    /// The caller token for a façade that requires one.
+    ///
+    /// A node started with `LOOM_AUTH_TOKENS_FILE` answers 401 to every route
+    /// but `/health` unless the request carries `Authorization: Bearer <token>`.
+    /// An open node ignores the header. An empty or blank token is treated as
+    /// none, so an unset variable passed straight through sends no header.
+    #[must_use]
+    pub fn bearer_token(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        self.bearer = (!token.trim().is_empty()).then(|| Secret(token.trim().to_owned()));
+        self
+    }
+
     /// Finish the client.
     #[must_use]
     pub fn build(self) -> LoomClient {
@@ -114,9 +156,11 @@ impl LoomClientBuilder {
             http: self.http.unwrap_or_default(),
             base: self.base,
             timeout: self.timeout,
+            tool_timeout: self.tool_timeout,
             min_max_tokens: self.min_max_tokens,
             max_attempts: self.max_attempts,
             retry_backoff: self.retry_backoff,
+            bearer: self.bearer,
         }
     }
 }
@@ -130,10 +174,12 @@ impl LoomClient {
         LoomClientBuilder {
             base: base.into().trim_end_matches('/').to_owned(),
             timeout: DEFAULT_TIMEOUT,
+            tool_timeout: DEFAULT_TOOL_TIMEOUT,
             min_max_tokens: DEFAULT_MIN_MAX_TOKENS,
             max_attempts: DEFAULT_MAX_ATTEMPTS,
             retry_backoff: DEFAULT_RETRY_BACKOFF,
             http: None,
+            bearer: None,
         }
     }
 
@@ -143,7 +189,8 @@ impl LoomClient {
         Self::builder(base).build()
     }
 
-    /// A client from `LOOM_BASE_URL`, falling back to `http://loom:8080/v1`.
+    /// A client from `LOOM_BASE_URL`, falling back to `http://loom:8080/v1`,
+    /// sending `LOOM_AUTH_TOKEN` as its caller token when that is set.
     ///
     /// Callers with their own precedence chain should read it themselves and
     /// pass the winner to [`LoomClient::builder`] — a library guessing at
@@ -154,7 +201,17 @@ impl LoomClient {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "http://loom:8080/v1".to_owned());
-        Self::new(base)
+        Self::builder(base)
+            .bearer_token(std::env::var("LOOM_AUTH_TOKEN").unwrap_or_default())
+            .build()
+    }
+
+    /// Attach the caller token, when the client holds one.
+    pub(crate) fn authorised(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.bearer {
+            Some(token) => request.bearer_auth(&token.0),
+            None => request,
+        }
     }
 
     /// The base URL this client is bound to.
@@ -238,8 +295,7 @@ impl LoomClient {
     /// [`Error::Malformed`] if the body is not JSON.
     pub async fn models(&self) -> Result<Value> {
         let resp = self
-            .http
-            .get(format!("{}/models", self.base))
+            .authorised(self.http.get(format!("{}/models", self.base)))
             .timeout(self.timeout)
             .send()
             .await
@@ -329,8 +385,7 @@ impl LoomClient {
         }
 
         let resp = self
-            .http
-            .post(format!("{}/chat/completions", self.base))
+            .authorised(self.http.post(format!("{}/chat/completions", self.base)))
             .timeout(self.timeout)
             .json(&body)
             .send()
@@ -487,6 +542,22 @@ mod tests {
         );
         // Not a suffix: a host that merely contains "/v1" keeps it.
         assert_eq!(LoomClient::new("http://h/v1/x").root(), "http://h/v1/x");
+    }
+
+    #[test]
+    fn a_token_never_reaches_debug_output() {
+        let c = LoomClient::builder("http://x")
+            .bearer_token("s3cret-token")
+            .build();
+        let shown = format!("{c:?}");
+        assert!(!shown.contains("s3cret-token"), "{shown}");
+        assert!(shown.contains("<redacted>"));
+    }
+
+    #[test]
+    fn a_blank_token_is_no_token() {
+        let c = LoomClient::builder("http://x").bearer_token("  ").build();
+        assert!(c.bearer.is_none());
     }
 
     #[test]

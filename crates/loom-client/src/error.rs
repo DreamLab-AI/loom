@@ -101,6 +101,30 @@ pub enum Error {
         /// The token budget on the final attempt.
         budget: u64,
     },
+
+    /// An ontology tool call was refused: by the façade, or by this client
+    /// when the tool is not in the contract the façade listed.
+    ///
+    /// The message leaves the base URL out on purpose. This text is handed to
+    /// a model as a tool result, where an address is noise that changes with
+    /// the deployment; the address is in `base`.
+    ///
+    /// `code` says whose fault it was: [`crate::TOOL_INVALID_ARGUMENTS`] and
+    /// [`crate::TOOL_UNKNOWN`] mean the caller asked wrongly, and
+    /// [`crate::TOOL_RETRIEVAL_FAILED`] means the node could not look. A tool
+    /// that looked and found nothing is not an error: it succeeds, and its
+    /// [`crate::Grounding`] says the corpus did not answer.
+    #[error("ontology tool {tool} was refused (code {code}): {message}")]
+    Tool {
+        /// The base URL that was being called.
+        base: String,
+        /// The tool, or the tool-plane method, that was refused.
+        tool: String,
+        /// The JSON-RPC error code.
+        code: i64,
+        /// The façade's explanation.
+        message: String,
+    },
 }
 
 impl Error {
@@ -125,7 +149,8 @@ impl Error {
             Self::Malformed { .. }
             | Self::ScaffoldOnly { .. }
             | Self::PassthroughRefused { .. }
-            | Self::Truncated { .. } => false,
+            | Self::Truncated { .. }
+            | Self::Tool { .. } => false,
         }
     }
 }
