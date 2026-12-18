@@ -49,6 +49,12 @@ pub fn api_error_parts(err: LoomError) -> (StatusCode, serde_json::Value) {
         // 400 — a genuinely malformed client request.
         LoomError::BadQuery(_) => (StatusCode::BAD_REQUEST, body("bad_query", &msg)),
 
+        // 504 — the query was stopped at its deadline. 503 — no SPARQL slot
+        // came free in that time. Neither is a degrade: the caller asked for an
+        // answer the node declined to keep computing, and should know.
+        LoomError::QueryTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, body("query_timeout", &msg)),
+        LoomError::QueryBusy(_) => (StatusCode::SERVICE_UNAVAILABLE, body("query_busy", &msg)),
+
         // 503 — retrieval-only node asked to delegate.
         LoomError::NoBackend => (StatusCode::SERVICE_UNAVAILABLE, body("no_backend", &msg)),
 

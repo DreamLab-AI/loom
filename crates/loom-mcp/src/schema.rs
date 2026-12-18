@@ -101,7 +101,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "loom.sparql",
-            "Read-only SPARQL over the Whelk-reasoned closure. Read forms only; a LIMIT is enforced.",
+            "Read-only SPARQL over the Whelk-reasoned closure. Read forms only; a LIMIT is enforced. A query is stopped at a deadline, so keep it selective. Refused outright: a query over 32 KiB, over 64 patterns or nested over 64 brackets deep; a cross product of three or more pattern groups that share no bound variable, or any cross product with a property path; more than 1,000 rows from VALUES alone; a sequence inside a path closure such as (p/q)+; an expression that could build a string over 64 KiB, or a BIND or SELECT expression that could build one over 4 KiB (a stored value counts as 1 KiB); a GROUP_CONCAT result used in a further expression rather than selected as it is; many function calls over long strings (64 KiB of arguments in total, 16 KiB when two groups are multiplied); and a BIND or SELECT function call in a query that multiplies two groups. A subquery of aggregates with no GROUP BY, or with LIMIT 1, is one row and multiplies nothing.",
             &json!({
                 "type": "object",
                 "properties": { "query": { "type": "string", "description": "A SELECT/ASK/CONSTRUCT/DESCRIBE query." } },

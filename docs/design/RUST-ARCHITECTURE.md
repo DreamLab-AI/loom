@@ -108,7 +108,7 @@ anyhow      = "1"
 tracing     = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 reqwest     = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-oxigraph    = "0.4"
+oxigraph    = "0.4"   # Erratum F (2026-12-18): now 0.5.14, default features off
 regex       = "1.10"
 sha2        = "0.10"
 async-trait = "0.1"
@@ -603,6 +603,8 @@ Router mapping (in `loom-facade/src/error.rs`, `impl IntoResponse for LoomError`
 | Variant | HTTP | Behaviour |
 |---|---|---|
 | `BadQuery` | 400 | reject the SPARQL/search |
+| `QueryTimeout` | 504 | the query was stopped at its deadline (Erratum F) |
+| `QueryBusy` | 503 | no SPARQL slot came free within the deadline (Erratum F) |
 | `NoBackend` | 503 | `/v1/*` with no `DISTILL_BACKEND_URL` |
 | `BackendUnreachable`, `BackendHttp` | 502 | propagate the model's failure, labelled |
 | `GraphUnavailable`, `SemanticUnready` | **not raised to the client** | degrade to lexical; surfaced in `/health` and in `Scaffold.fusion_path` |
@@ -622,6 +624,116 @@ Three layers, all under `cargo test --all-features` + `cargo clippy --all-target
 - `loom-scaffold`: **port the entire `_selftest()` fixture** (the 7-class inline fixture + all its assertions — wrapper present, seed section, is-a line, relations line, 1-hop neighbour defs, seed-not-repeated, hops=0 suppression, irrelevant→empty, budget clamp trims sections, impossible budget→empty, `scaffold_messages` insert/merge/parts/no-match) as Rust `#[test]`s. This is the correctness anchor: **Rust output must be byte-identical to Python** on the fixture. A golden-file test pins the exact `[ONTOLOGY CONTEXT]` block string.
 - `policy.rs`: table-test `effective_budget` across (`confidence_injection` on/off × top_score below/at/above thresholds) — proves the gate math matches Python's branch exactly.
 - `loom-graph-oxigraph`: the SPARQL clamp — `_FORBIDDEN` rejects INSERT/DELETE/LOAD/CLEAR/DROP/SERVICE; `_READ_FORM` requires SELECT/ASK/CONSTRUCT/DESCRIBE; LIMIT injection on unclamped SELECT; row cap truncation flag. **Erratum D (2026-08-17, audit finding 3, EXP-004):** the implemented clamp is *stronger than the Python original by design* — a naive `^\s*SELECT` test let a `PREFIX ex:<…> SELECT …` (or `BASE`/comment-prologue-led) query slip past LIMIT injection and evaluate unbounded until the post-hoc row cap. The clamp is a **security control, not a parity feature**, so the Rust version consumes any leading `BASE`/`PREFIX`/comment prologue and injects LIMIT for those SELECTs too — a deliberate, documented divergence from Python (`crates/loom-graph-oxigraph/src/lib.rs`; 4 new clamp tests).
+- **Erratum F (2026-12-18) — a query's work is bounded, not only its result.** The LIMIT clamp and
+  the row cap bound what a query returns. A `COUNT` or an `ORDER BY` over a product still computed
+  in full, on an async worker, with no deadline, so one caller could stall chat and tools for
+  everyone (finding relayed from the Stratum session; confirmed by reading the code, not observed
+  on a live node). Review of the first fix then found that a few kilobytes of query could also
+  abort the process outright (below). These bounds now apply to `/loom/sparql`, `/loom/search`
+  and the `loom.sparql` tool alike:
+  - **Off the async workers.** Each query is parsed, checked and evaluated on a thread of its
+    own with a 256 MiB stack. The parser and the evaluator recurse as deep as a query nests, and
+    about 1,000 nested groups (2 KB of text) overflowed a 2 MiB stack, which aborts the process:
+    it is a signal, not a panic. A query is also refused unparsed above 32 KiB or 64 bracket
+    levels (`MAX_QUERY_BYTES`, `MAX_NESTING`).
+  - **A slot cap and one deadline.** `LOOM_SPARQL_MAX_CONCURRENT` queries evaluate at once; a query
+    has `LOOM_SPARQL_TIMEOUT_MS` to get a slot and finish. Past it the caller gets `QueryTimeout`
+    (504) or, if it never got a slot, `QueryBusy` (503), and the evaluator is cancelled. A query
+    that got its slot late and then ran out of time is a `QueryTimeout`. A caller whose request
+    future is dropped cancels its query the same way (tested by aborting the calling task, not by
+    closing a socket). A slot is released when the evaluation has stopped, not when the caller
+    stops waiting. Label search (`/loom/search`) has the same number of slots of its own, so
+    caller-written SPARQL that is slow to stop cannot take it down.
+  - **A shape guard.** The deadline acts only when the evaluator reads from the store, so a
+    query is refused (`BadQuery`) before it starts when its shape does unbounded work between
+    reads or without any (`loom-graph-oxigraph/src/shape.rs`). Seven rules, each answering a query
+    that was run and seen to outlast its cancellation or exhaust memory:
+    1. *Cross width.* At most two groups of patterns that share no certainly-bound variable. A
+       group counts when it can yield more than one row, with or without a variable (`VALUES`,
+       `UNION`). A variable that `OPTIONAL`, `BIND`, `UNDEF` or one `UNION` branch may leave
+       unbound links nothing, which is the optimiser's own test for a join key. Subqueries,
+       `OPTIONAL`, `UNION`, `MINUS`, `LATERAL` and the pattern inside any `EXISTS` are followed.
+       A property path may not be in a cross product at all: its rows are computed up front.
+       A pattern that yields one row (aggregates with no `GROUP BY`, or `LIMIT 1`) multiplies
+       nothing, and what it reads is scored on its own.
+    2. *Rows without the store.* At most 1,000 rows from `VALUES` blocks and empty groups,
+       multiplied across the query.
+    3. *Computed value size.* An upper bound on every computed value is derived, taking a stored
+       value as 1 KiB, and capped at 64 KiB. `BIND(CONCAT(?v, ?v) AS ?w)` chained 31 times built
+       2 GiB from 1 KB of query with no store read. A `REPLACE` with a literal pattern that cannot
+       match the empty string is sized from the shortest match. A `GROUP_CONCAT` has no bound, so
+       its result may be selected but not used in a further expression: 520 bytes of query joined
+       8,000,000 labels, copied and hashed the result, and ran 73 s past cancellation at 4.8 GB.
+    4. *Pattern count.* At most 64 patterns and operators. Join planning has no cancellation:
+       past a 300 ms deadline, 50 joined patterns finished in time, 100 held the slot 0.3 to
+       0.7 s longer and 200 held it 8 to 13 s longer.
+    5. *No sequence inside a path closure.* `(p/^p)+` ran 2 s past its cancellation on 16,000
+       triples; `p+`, `(p|q)*` and `^p*` are served.
+    6. *Values kept per row.* Every distinct value a `BIND` or `SELECT` expression builds is kept
+       until the query ends (the same value in a `FILTER` is dropped at once). Such a value is
+       capped at 4 KiB, and a query that multiplies two groups may not bind the result of a
+       function call. Before: 56 KB bound for each of 16,000 triples was 894 MB, and 40 bytes for
+       each row of a two-way product was 0.74 GB within 5 s.
+    7. *Work per row.* The argument sizes of every function call in the query are summed and
+       capped at 64 KiB, or 16 KiB when two groups are multiplied. Before: 500 hashes of a 59 KB
+       value over 1,000 `VALUES` rows ran 66 s past cancellation with no store read.
+
+    Rules 6 and 7 and the `GROUP_CONCAT` and single-row clauses came from a third review, which
+    broke the five-rule guard with the queries quoted above. Its two lesser findings are fixed in
+    the pre-parse scan: the bracket count now reads `<` both as an IRI opener and as a comparison
+    (`?a<((1))&&?b>0` hid its brackets), and a quote that never closes is scanned once, not once
+    per following quote (58 ms on an async worker at the length cap). The bracket cap remains a
+    best effort, since only a parse can tell the two readings of `<` apart; what holds is the
+    length cap with the 256 MiB stack, measured at the deepest nesting 32 KiB can express
+    (16,000 groups, 16,000 parentheses, 10,900 path groups) without overflow.
+
+    The guard is not a cost model and not a memory bound. It stops amplification that a short
+    query could otherwise buy; the deadline and the slot cap bound the rest. Three reviews each
+    broke it with a shape no rule named, so it should be read as a limit on amplification, not a
+    proof. Rules 6 and 7 cap a cost per row and leave the number of rows to the deadline: the
+    largest `BIND` still served, over every triple of the real closure, added about 320 MB.
+  - **Checked against the review's queries and the real closure.** The 46 attack queries from
+    the review are all refused, or stopped within 15 ms of a 300 ms deadline (before: process
+    abort, memory exhaustion, or a slot held for minutes). On the 282k-triple closure at the
+    default 5 s, 21 ordinary queries (class listings, label search, `rdfs:subClassOf+` closures,
+    histograms, `GROUP_CONCAT`, `DESCRIBE`, `CONSTRUCT`) were all served and none was refused: 20
+    within 1.3 s, and a `COUNT` over every pair of sibling classes in 5.0 s, just inside the
+    deadline. Nine heavy queries all answered their caller at the deadline.
+  - **Why a guard at all.** Cancellation needs oxigraph 0.5 (0.4 has none), and the evaluator
+    looks at its token only when it reads from the store. Measured on synthetic stores, cancelled
+    300 ms in: a two-way product over 4,000 triples stopped in 2 ms; a three-way product took
+    1.5 s; a four-way product over 400 triples took 7.4 s, and over 4,000 triples was still
+    running when the measurement was abandoned after several minutes.
+  - **Known gap: memory, and a sort under way.** Memory is bounded only indirectly by the
+    deadline, and the evaluator cannot be stopped inside a sort or a large path closure. On the
+    282k-triple closure at 5 s: `ORDER BY` over a join on a hub variable, and over a two-way
+    product, still held their slot 20 s after the caller was answered; a path closure over every
+    predicate held it 1 to 3.5 s. (A sort of 64 KiB computed values held it 6 s; rule 6 now
+    refuses that query.) There is also no
+    fairness between callers: two clients that each loop a query the guard serves can keep both
+    slots, and others get `QueryBusy`. The structural fix for all of these is to evaluate in a
+    child process with a memory limit that is killed at the deadline, which is not built. Measured on the 282k-triple
+    closure (release build), each cancelled at its deadline:
+
+    | Query | Deadline | Caller answered | Slot free after | Peak memory |
+    |---|---|---|---|---|
+    | `COUNT` over a two-way product | 0.5 s | 0.50 s | 0.07 s | under 0.8 GB |
+    | `COUNT` over a three-pattern join on one variable | 0.5 s | 0.50 s | 0.08 s | under 0.8 GB |
+    | `ORDER BY` over a two-way product | 0.5 s | 0.50 s | 7.4 s | 0.8 GB |
+    | `COUNT` over a two-way product | 10 s | 10.0 s | 0.11 s | not isolated |
+    | `ORDER BY` over a two-way product | 10 s | not recorded | still held at 60 s | 10 GB |
+
+    So the caller is always answered on time and the façade stays responsive, but a query that
+    buffers a large stream can hold a slot and memory for minutes. At the measured rate of
+    about 1 GB per second per query, the defaults (5 s, two slots) put the worst case near 10 GB;
+    that is an estimate from the rows above, not a further measurement. Closing the gap needs a row or memory budget inside the
+    evaluator, which oxigraph does not offer.
+  - **Dependency change.** oxigraph 0.4.11 to 0.5.14 with default features off: the in-memory
+    store only, so RocksDB and its C++ build leave the tree. `Cargo.lock` holds `sha1` at 0.11 to
+    match the `sha2` and `md-5` that `spareval` resolves; a fresh resolve that mixes 0.10 and 0.11
+    of those does not compile. One capability goes with the default features: oxigraph 0.4
+    always parsed RDF-star quoted triples, and 0.5 parses triple terms only under its `rdf-12`
+    feature, which is off. The published closure contains none.
 - `Iri::slug` / `Iri::from_slug` round-trips; `_ref_to_slug` equivalence for `urn:ngm:class:<slug>` and bare slug.
 
 ### 8.2 Integration — adapters against real deps (feature-gated, CI services)
@@ -730,6 +842,8 @@ One `Config` struct (`loom-facade/src/config.rs`), `figment`- or hand-parsed fro
 | `LOOM_MIN_INJECT_FRACTION` | `0.4` | scaffold | weakest match still gets this budget fraction |
 | `LOOM_SPARQL_LIMIT` | `10000` | graph | injected LIMIT on unclamped SELECT |
 | `LOOM_SPARQL_MAX_ROWS` | `10000` | graph | server-side row cap |
+| `LOOM_SPARQL_TIMEOUT_MS` | `5000` | graph | deadline for one query, the wait for a slot included; `0` or unparseable takes the default (Erratum F) |
+| `LOOM_SPARQL_MAX_CONCURRENT` | `2` | graph | SPARQL queries evaluating at once, and separately label searches; `0` or unparseable takes the default (Erratum F) |
 | `LOOM_SEMANTIC_FALLBACK` | `0` | facade | **master switch for the HNSW fallback.** Stays `0` until the recall-gate test (§8.4) clears. |
 | `LOOM_HNSW_ARTIFACT` | `/app/data/ontology-corpus.rvdb` | vector | **ruvector-core storage DB path** (redb), mirrored per generation. `VectorDB::new(DbOptions{storage_path,..})` auto-rebuilds the HNSW index from the persisted vectors on open (verified in `vector_db.rs`) — it is NOT a serialised HNSW graph file. |
 | `LOOM_SEMANTIC_K` | `5` | vector | ANN k for the fallback |
