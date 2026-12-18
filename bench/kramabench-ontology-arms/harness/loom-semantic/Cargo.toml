@@ -1,0 +1,13 @@
+[package]
+name = "loom-semantic"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+loom-vector-ruvector = { path = "/home/devuser/workspace/loom/crates/loom-vector-ruvector" }
+loom-embed-xinference = { path = "/home/devuser/workspace/loom/crates/loom-embed-xinference" }
+ruvector-core = { path = "/home/devuser/workspace/ruvector/crates/ruvector-core", default-features = false, features = ["hnsw", "storage", "simd", "parallel"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
