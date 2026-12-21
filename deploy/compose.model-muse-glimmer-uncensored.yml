@@ -1,0 +1,50 @@
+# TRIAL profile (2026-12-20): AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF Q8_0,
+# served INSTEAD OF the default model on :8085 raw / :8084 façade. Layer over the base:
+#
+#   deploy/model-swap.sh muse-glimmer-uncensored   # swap in (idle check, smoke, rollback)
+#   deploy/model-swap.sh qwen4-uncensored-c256     # back to the daily driver
+#
+# Model: Meta Muse Glimmer 1.5, dense ~29.6B, 52 layers, [L,L,L,G] attention with a
+# 2048-token sliding window (13 global layers, 2 KV heads) -> KV ~13 KB/token f16, so
+# 262K context costs ~3.5 GB. Image/video input (mmproj BF16, 3.85 GB). Apache-2.0.
+# Uncensoring: rank-1 refusal-direction ablation on all 105 residual writers (uploader
+# card: MMLU 89.8 -> 90.6 on 500 q, KLD 0.0077, refusals 0). Q8_0 is 29.6 GB.
+# Weights -> /models/muse-glimmer-1.5-30B-uncensored (SHA256SUMS verified on download).
+#
+# Runtime: loom-model:llamacpp-muse-5617839-sm89 (Ada rebuild 2026-12-21; the untagged one is Turing sm_75) = llama.cpp master 18e1bd7 (2026-12-20, has
+# #35153 vision) + open PRs #35191 (tool_choice / disabled thinking) and #35302 (reasoning
+# budget). #35283 (token-aware parser) conflicts with #35191 and is left out. Built from
+# ~/githubs/engines/Dockerfile.llamacpp-local.
+#
+# Thinking: Muse knows reasoning_effort low | medium | high | xhigh (template default
+# xhigh, which runs long). Server default here is high; clients override per request.
+# The template has no true off mode, so enable_thinking:false relies on #35191.
+# Sampling: Meta defaults temp 1.0, top_p 0.95, top_k 64.
+# Spec decoding: off here. The unsloth DFlash-2 drafter (~24% acceptance) is benched
+# separately text-only, since the serve script refuses dflash with vision.
+name: loom-model
+services:
+  model:
+    image: loom-model:llamacpp-muse-5617839-sm89
+    environment:
+      LOOM_MODEL_PROFILE: muse-glimmer-uncensored
+      MAIN_GGUF: /models/muse-glimmer-1.5-30B-uncensored/Muse-Glimmer-1.5-30B-Uncensored-Q8_0.gguf
+      MMPROJ: /models/muse-glimmer-1.5-30B-uncensored/mmproj-Muse-Glimmer-1.5-30B-Uncensored-BF16.gguf
+      MTP_GGUF: ""
+      OVERRIDE_TENSOR: ""
+      CHAT_TEMPLATE_FILE: ""
+      ALIAS: muse-glimmer-1.5-30b-uncensored-q8_0
+      CTX_SIZE: "262144"
+      KV_TYPE: f16
+      EXTRA_ARGS: "-ub 1024 -b 4096 --image-max-tokens 4096"
+      VISION: "1"
+      THINKING: "1"
+      REASONING_EFFORT: high
+      REASONING_FORMAT: ""
+      REASONING_PRESERVE: "0"
+      TEMP: "1.0"
+      TOP_P: "0.95"
+      TOP_K: "64"
+      MIN_P: "0.0"
+      SPEC: "off"
+      LORA_GGUF: ""

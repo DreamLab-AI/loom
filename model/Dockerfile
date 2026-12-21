@@ -1,8 +1,9 @@
-# Loom model engine — llama.cpp llama-server, CUDA build for the host's 2x Quadro RTX 6000
-# (Turing sm_75 — CMAKE_CUDA_ARCHITECTURES=75, NOT 89/Ada). Serves Qwen3.8-27B on :8085.
+# Loom model engine — llama.cpp llama-server, CUDA build for the host's 2x RTX 6000 Ada
+# (sm_89, 48 GB each; upgraded from 2x Quadro RTX 6000 Turing sm_75 on 2026-12-21).
+# CUDA_ARCH is a build arg: pass --build-arg CUDA_ARCH=75 to rebuild for the old Turing cards.
 #
 # Current pin: llama.cpp v1.0.0 (2026-11-13), including Ripple/ricursive support.
-# Rollback image: loom-model:b11982. CUDA architecture remains Turing sm_75.
+# Rollback image: loom-model:b11982 (Turing sm_75 build; runs on Ada only via PTX JIT, if at all).
 #
 # Previous qualification: b11982 (8a199ad, 2026-10-29). Over the previous pin
 # (cc83d7b, 2026-08-29): GDN chunked/state-column CUDA kernels for qwen35 (#29353,
@@ -28,12 +29,14 @@ RUN git init /src && cd /src \
     && git fetch --depth 1 origin ${LLAMA_COMMIT} \
     && git checkout FETCH_HEAD
 
+# Declared after the source fetch so changing it keeps the fetched-source cache layer.
+ARG CUDA_ARCH=89
 # GGML_NATIVE=OFF: image is host-only today, but don't tie the binary to the build box's
 # CPU flags — the GPUs do the work.
 RUN cmake -S /src -B /src/build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DGGML_CUDA=ON \
-        -DCMAKE_CUDA_ARCHITECTURES=75 \
+        -DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCH} \
         -DGGML_NATIVE=OFF \
         -DBUILD_SHARED_LIBS=OFF \
     && cmake --build /src/build --target llama-server -j
