@@ -2396,6 +2396,17 @@ mod tests {
         assert_refused(&unlisted, &["abcdefghij"]);
     }
 
+    /// The lenient parser lets one through when the datatype is a full IRI.
+    #[test]
+    fn a_lang_string_without_a_tag_is_left_out_only_on_a_listed_predicate() {
+        let untagged = "\"x\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#langString>";
+        let listed = load_prefixed(&format!(":a a owl:Class ; dc:source {untagged} .\n"));
+        assert!(listed.available, "{:?}", listed.error);
+        assert_eq!((listed.triples, listed.rejected_statements), (1, 1));
+        let unlisted = load_prefixed(&format!(":a a owl:Class ; rdfs:label {untagged} .\n"));
+        assert_refused(&unlisted, &["without a language tag"]);
+    }
+
     #[test]
     fn an_axiom_annotation_is_left_out_only_if_every_part_of_it_is_citation_detail() {
         // The same shape that is dropped as a unit for a listed property and
