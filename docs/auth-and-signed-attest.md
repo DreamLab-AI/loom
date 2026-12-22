@@ -11,7 +11,8 @@ before they existed, and tests pin that (`tests/caller_tokens.rs`,
 | `LOOM_CORS_ORIGINS` | unset | Origins allowed cross-origin while tokens are on. Ignored while they are off. |
 | `LOOM_ATTEST_SIGNERS` | unset | `POST /loom/attest` needs the human's signed Nostr decision event. |
 | `LOOM_ATTEST_EXPIRY_CALLERS` | unset | With signers and caller tokens on: the caller names that may record an unsigned `expired` outcome, with the case's signed request, after its deadline. Unset, every unsigned expiry is refused. |
-| `LOOM_ATTEST_REQUESTERS` | unset | With the expiry setting above: the Nostr public keys that may have signed the case request an unsigned expiry relies on. Set, an expiry whose request was signed by any other key is refused. Unset, the signer of that request is not checked. |
+| `LOOM_ATTEST_REQUESTERS` | unset | With signers on: the Nostr public keys that may have signed a case request (kind 31402). Set, a request signed by any other key is refused, with a decision or an expiry. Unset, the signer of a request is not checked and **no case is ever reported with `authority: "ledger"`**. |
+| `LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER` | unset | **Development only.** `1` allows `authority: "ledger"` without a requester list, whoever signed the request. Each such case says so in its `reason`, and `verify` and `/loom/generation` name the rule. It has no effect while the list is set. Any value but `1` or `0` stops the process. |
 | `LOOM_FACADE_BIND` | `0.0.0.0` | The address the listener binds. Independent of the others. |
 
 An empty value counts as unset. A value that is present but cannot be honoured
@@ -272,7 +273,13 @@ kind-31402, in `request_event`. The Loom then checks:
 - the event is well formed, its id and signature hold, its kind is 31402 and
   its one `d` tag is this case and digest (`422`, `401`, `403` as above);
 - if it declares a `stale_after`, the relay would enforce it: at the top level,
-  whole Unix seconds or RFC 3339 with an offset, with a `level` tag (`422`);
+  whole Unix seconds or a date and time the forum reads, with a `level` tag
+  (`422`). The Loom accepts exactly the forum's spellings: `YYYY-MM-DD`, then
+  `T`, `t` or a space, `HH:MM:SS` (second up to 60), an optional fraction, and an
+  offset, `Z`, `z` or `±HH:MM`. A time without an offset is refused, as the
+  relay refuses it: the producer may have meant its local time. So is an expiry
+  given only inside `fields` or only as `staleAfter`;
+- with a `level` tag, its content is a JSON object (`422`);
 - with `LOOM_ATTEST_REQUESTERS` set, one of its keys signed it (`403`
   `requester_not_allowed`; `503` when the set was never loaded);
 - it is **the very event the decision cites** (`403`). For a supersession, which
@@ -287,21 +294,22 @@ adopts anything. The subject is read as the forum's client reads it, for a
 request on the `ontology-governance` panel: the content's `iri`, else a
 `context_url` tag that is a `urn:` IRI.
 
-Send the request with the **first** delivery of a decision: a repeat is answered
-with the row the event already has, which does not change. The Loom also finds
-the request itself when an earlier row of the case (an expiry, or a decision this
-one supersedes) recorded it. Without the request the decision is ledgered as
-before, and `verify` leaves it to the relay.
+Send the request with the first delivery of a decision where you can. The Loom
+also finds the request itself when an earlier row of the case (an expiry that
+counts, or a decision this one supersedes) recorded it. Without the request the
+decision is ledgered as before, and `verify` leaves it to the relay until a later
+delivery brings it (see "A repeated event").
 
 **Which code decides.** The contract's one author is the forum's crate
-`nostr-bbs-core`. The Loom restates four of its rules in
-`crates/loom-facade/src/routes/proposal.rs`, because the newest published release
-(1.0.0-beta.24) was cut before `decision_adopts_proposal` and
-`expired_proposal_refusal` were added. The forum's shared vectors for both are
-copied under `crates/loom-facade/tests/fixtures/governance-contract/`, pinned by
+`nostr-bbs-core`. The Loom restates five of its rules in
+`crates/loom-facade/src/routes/proposal.rs`, to keep the crate's dependency tree out
+of the service (release 1.0.0-beta.26 is the first with all of them). They were
+checked against **revision 1.1** of the governance contract; `GET /loom/generation`
+names the revision and commit under `attest.governance_contract`. The forum's
+shared vectors are copied under `crates/loom-facade/tests/fixtures/governance-contract/`, pinned by
 commit and SHA-256, and posted through the real route by
-`tests/decision_proposal.rs`. Replace the module with the crate when a release
-has the functions.
+`tests/decision_proposal.rs`. When the contract moves on, take the new vectors
+first and make the rules pass them.
 
 ### What the row records
 
@@ -360,7 +368,7 @@ ledger holds rows written from a verified event it also lists them:
      "event_id": "…", "event_sha256": "…", "signer": "human:…",
      "outcome": "promote", "action": "promote", "request": "…",
      "subject": "urn:ngm:class:…",
-     "proposal": {"event_id": "…", "signed_by": "…", "signer_checked": false,
+     "proposal": {"event_id": "…", "signed_by": "…", "signer_checked": true,
                   "level": "content", "subject": "urn:ngm:class:…", "stale_after": null},
      "adopts": true, "event_created_at": 1797865009, "in_force": true},
     {"seq": 1, "entry_id": "…", "case_id": "4f1c…6f",
@@ -396,13 +404,51 @@ page. One case lists at most 50 decisions in `chain` (the newest) and in
 
 Fetch each `event_id` from the relay, check it is a kind-31403 by that key,
 and compare its hash. A ledger with no signed row has no `signed`, `cases` or
-`page` key, so the answer is byte-for-byte what it was.
+`page` key. With signers off and no requester setting there is no `requester_rule`
+either, and the answer is byte-for-byte what it was.
 
 ### A repeated event
 
-Sending the same event again (same `id`) does not append. The answer is `200`
-rather than `201`, with the `entry_id` of the row written the first time and
+Sending the same event again (same `id`) does not append a decision. The answer is
+`200` rather than `201`, with the `entry_id` of the row written the first time and
 the current `chain_head`. Simultaneous deliveries of one event produce one row.
+
+**A repeat that brings the request.** When the ledger does not hold the request
+the decision cites, a repeat may carry it in `request_event`. It passes every
+check of a first delivery (another request than the one cited is `403`, and
+nothing is written). The Loom then appends one more row, and `verify` judges the
+decision with the request, so its case can go from `relay` to `ledger`:
+
+```json
+{"entry_id": "…the decision's own row…", "chain_head": "…",
+ "upgrade": {"recorded": true, "entry_id": "…the new row…"}}
+```
+
+- The decision's row is not touched. The new row has the predicate
+  `governance-decision-upgrade:<outcome>` and records `upgrades_event`,
+  `upgrades_entry`, `upgraded_by` (the caller's name, `null` with tokens off) and
+  the `proposal`. It has no `event_id`: it is not a second decision, and a reader
+  of `ledger.jsonl` must not count it as one. The entry's own `ts` says when.
+- `verify` shows it as `signed[].upgraded` (`entry_id`, `at`, `by`).
+- It only ever raises what is said. The answer is
+  `"upgrade": {"recorded": false, "reason": "…"}` when the decision does not adopt
+  that request (a rejection never does), when by that request any decision of the
+  case was signed too late or adopts nothing, or when the row is too old to say
+  which request it cites.
+- That "any decision" includes one that is **already out of force**, for example a
+  second first-order decision (`case_already_decided`) that the request shows was
+  signed late. Nothing would be lost by the upgrade then, but it is refused all the
+  same, and the case stays with the relay.
+- **A finding.** When the request shows that the relay refuses *this* decision
+  (`proposal_expired`, `decision_level_mismatch`), or that it changes nothing
+  (`adopts_nothing`), a row with the predicate `governance-decision-finding:<outcome>`
+  records that, once; the answer names it in `upgrade.finding_entry_id`. `verify`
+  shows it as `signed[].finding` (`finding`, `request`, `entry_id`, `at`, `by`) and
+  in the case's `reason`. `outcome` and `in_force` stay as first recorded, because a
+  later delivery takes nothing out of force: **do not act on a decision that has a
+  `finding`** without asking the relay.
+- Once the request is held, further repeats append nothing and have no `upgrade`
+  key, however many arrive at once.
 
 ### Existing ledgers
 
@@ -472,7 +518,8 @@ afterwards.
   checks neither: `authority` is `relay`. With it, the Loom has checked the
   signed request against the signed decision (section 2). It still cannot tell
   whether the relay holds that request, or, without `LOOM_ATTEST_REQUESTERS`,
-  whose key signed it (`proposal.signer_checked: false`).
+  whether its signer (`proposal.signed_by`) is anybody the forum knows; it then
+  reports `authority: "relay"`.
 - **Nothing is checked about the corpus.** No row says that the change was
   applied, or that what was applied is what was proposed.
 - **`at` is not verified.** It must be an RFC 3339 date and time with an offset,
@@ -493,8 +540,8 @@ afterwards.
   - the authenticated caller is named (else 403 `expiry_caller_not_allowed`);
   - `request_event` carries the case's complete signed kind-31402 request:
     its id and signature verify (else 401), its `d` tag is the `case_id` and
-    the `digest` (else 403), and its content's `stale_after` is Unix seconds or
-    RFC 3339 with an offset, beside a `level` tag (else 422). The Loom keeps no record of cases, so
+    the `digest` (else 403), and its content's `stale_after` is one the forum
+    reads (section 2), beside a `level` tag (else 422). The Loom keeps no record of cases, so
     this is how it knows the case exists and when it expires. Unless
     `LOOM_ATTEST_REQUESTERS` is set (below) it does not check who signed the
     request, or that the relay holds it;
@@ -509,8 +556,21 @@ afterwards.
   `request_signer_checked`, `stale_after` and the request's facts as
   `proposal`. It is refused with 409 `expiry_refused_signed_case` when the case
   already has a signed decision, unless that decision was signed after the
-  deadline or cites no request: neither decides the case. The same expiry twice is one row. An `expired` request that
+  deadline or cites no request: neither decides the case. The same expiry twice is one row;
+  an expiry over another request of the case is another row. An `expired` request that
   carries a decision event is still 403: no signed action stands for an expiry.
+- **Which decisions an expiry touches.** Only one that cites the very request the
+  expiry was recorded for. Its deadline is never applied to a decision that cites
+  another request, or none. It counts only while its caller is named in
+  `LOOM_ATTEST_EXPIRY_CALLERS` and, with a requester list, its request's signer is
+  on it: both are judged again by the present settings each time the ledger is
+  read. `cases[].expiries` lists each expiry with `applies` and, when `false`, the
+  `reason`; a case left to the relay repeats that in its own `reason`. Before this
+  rule, a caller entitled to record expiries could hold a genuine decision out of
+  force with a request of its own making. **Renaming a caller, or taking it off the
+  setting, therefore stops its old expiries counting**: a late decision that arrived
+  before the expiry and without its request then reads as in force again, with
+  `authority: "relay"`. Under its new name the caller can record the expiry again.
 - **What an expiry attests, exactly.** That a named, authenticated caller
   presented a syntactically valid signed kind-31402 request for this case id
   whose stated `stale_after` had passed by this service's clock. Nothing about
@@ -590,8 +650,15 @@ afterwards.
     not when it was delivered, and the expiry second itself is in time. The Loom
     marks the row `relay_would_refuse: "proposal_expired"`. The deadline is that
     of the request the decision cites, when the Loom has verified it; otherwise
-    the one the case's expiry row relied on. When that expiry relied on a
-    different request, the case is the relay's to settle, and says so.
+    the one kept by an expiry recorded for that same request. An expiry of a
+    different request sets no deadline here. When a listed requester signed that
+    request, the case is the relay's to settle, and says so.
+  - *Verb.* A `promote` of a `demotion`, a `demote` of a `content` or `schema`
+    proposal, and either on an unknown level are refused by the relay as
+    `decision_level_mismatch` (contract amendment 1.1). The Loom marks the row with
+    that token when it has verified the request, and the case stays open for the
+    right decision. An older relay stored such a decision and closed the case with
+    it, so a case that holds one reports `authority: "relay"`.
   - *Storage.* The relay keeps one 31403 per `(kind, signer, d)`, the greatest
     `created_at`, ties to the lowest id (`relay_do/storage.rs:38-47`). A
     supersession that would lose to the same signer's stored event on that case
@@ -606,8 +673,8 @@ afterwards.
     one-element list), the chain as `chain` (root first), and the events
     the relay would refuse as `refused`. `conflicting` is always `false`.
     `outcome` is `null` when the decision in force does not adopt its proposal
-    and does not reject it either (a `promote` of a demotion, a decision about
-    another subject): the relay records such a decision, and it changes nothing.
+    and does not reject it either (a decision about another subject): the relay
+    records such a decision, and it changes nothing.
   - **`authority`.** `ledger` means that the Loom itself checked the decision in
     force against the proposal it answers, and that nothing it knows of puts the
     answer in doubt. Every one of these holds:
@@ -617,9 +684,19 @@ afterwards.
     3. it was signed before the proposal expired;
     4. the chain is one signer's own decisions, all about that one request, and
        that signer did not sign the request;
-    5. with `LOOM_ATTEST_REQUESTERS` set, one of its keys signed the request;
+    5. `LOOM_ATTEST_REQUESTERS` is set and one of its keys signed the request. A
+       signature shows which key signed and nothing about the key, so without a
+       list anybody could sign the request that a decision is checked against, and
+       the reason is "no requester list configured";
     6. nothing in the case was refused in an order that only the relay knows, and
-       no expiry of the case relied on another request.
+       no expiry that counts relied on another request signed by a listed key.
+
+    With `LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER=1` and no list, 5 is not checked and
+    `ledger` carries a `reason` that begins "development only". Development sign-off
+    is allowed, never silently: treat that `reason` as "not signed off". `verify`
+    also states the rule in force as `requester_rule` (`listed`, `unset`,
+    `development_any_key`, `not_loaded`), and so does `GET /loom/generation` under
+    `attest`. No other answer of the Loom carries an `authority`.
 
     `relay` means anything else, and `reason` says what: most often that the
     request was never presented to the Loom. A rejection is always `relay`: it
@@ -639,6 +716,14 @@ afterwards.
     (`CASE_STATES_OPEN_TO_DECISION`, `governance.rs:1597`, `:1671`). The Loom
     does not read appeals and would mark that decision `case_already_decided`; and anything the relay holds that was never sent
     to the Loom. Settle those against the relay's decision chain.
+  - **Later the same day.** `authority: "ledger"` also requires
+    `LOOM_ATTEST_REQUESTERS`. An expiry counts only for the request it was
+    recorded for, so a decision that read `proposal_expired` because of an expiry on
+    another request reads as in force: `outcome`, `in_force`, `chain` and `refused`
+    all move. A verb opposite to its proposal is refused
+    (`decision_level_mismatch`), not in force. Added: `requester_rule`,
+    `signed[].upgraded`, `signed[].finding` and `cases[].expiries`, and `upgrade` in
+    the answer to `POST /loom/attest`.
   - **Changes of meaning in the response, 22 December 2026.** `authority:
     "ledger"` now requires the checked proposal; it used to be given to any
     single signer's undisputed chain, whatever it cited. `outcome` can be
@@ -653,7 +738,7 @@ afterwards.
     outcome). Added: `signed[].supersedes`, `signed[].relay_would_refuse`,
     `cases[].chain`, `cases[].refused`, `cases[].authority`, `cases[].reason`.
   - **Which relay this models.** The rules above are those of nostr-rust-forum's
-    `main` at **1ec52580** (22 December 2026), which contains 6cb84b88. A live
+    `main` at **138f63a8** (22 December 2026, contract revision 1.1), which contains 6cb84b88. A live
     relay running an older build keeps different rules: before 6cb84b88 there was
     no `case_already_decided` gate, so a same-signer second first-order decision
     was accepted and the newest `created_at` of that signer was the one stored;

@@ -602,3 +602,74 @@ fn a_signer_roster_that_is_not_keys_stops_the_process() {
         assert!(stderr.contains("LOOM_ATTEST_SIGNERS"), "{roster}: {stderr}");
     }
 }
+
+/// What the binary logs up to "listening", over an empty directory on a
+/// throwaway loopback port.
+#[cfg(feature = "attest")]
+fn start_up_log(env: &[(&str, &str)]) -> String {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let log = scratch.path().join("log");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_loom-facade"))
+        .env_clear()
+        .env("LOOM_FACADE_PORT", "0")
+        .env("LOOM_FACADE_BIND", "127.0.0.1")
+        .env("ONTOLOGY_INDEX", scratch.path().join("scaffold-index.json"))
+        .envs(env.iter().copied())
+        .stdout(std::fs::File::create(&log).expect("log file"))
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn loom-facade");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut text = String::new();
+    while Instant::now() < deadline && !text.contains("listening") {
+        std::thread::sleep(Duration::from_millis(50));
+        text = std::fs::read_to_string(&log).expect("read the log");
+    }
+    child.kill().expect("kill");
+    child.wait().expect("reap");
+    assert!(text.contains("listening"), "it never started: {text}");
+    text
+}
+
+#[cfg(feature = "attest")]
+#[test]
+fn start_up_says_which_requester_rule_is_in_force() {
+    let key = "4f355bdcb7cc0af728ef3cceb9615d90684bb5b2ca5f859ab0f0b704075871aa";
+    let signers = ("LOOM_ATTEST_SIGNERS", key);
+    let development = ("LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER", "1");
+    for (env, want) in [
+        (vec![signers], "no requester list configured"),
+        (
+            vec![signers, ("LOOM_ATTEST_REQUESTERS", key)],
+            "signed by one of the 1 listed requester keys",
+        ),
+        (vec![signers, development], "DEVELOPMENT ONLY"),
+        (
+            vec![signers, development, ("LOOM_ATTEST_REQUESTERS", key)],
+            "LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER has no effect",
+        ),
+    ] {
+        let log = start_up_log(&env);
+        assert!(log.contains(want), "{want:?} is not in:\n{log}");
+        assert!(!log.contains(key), "keys are counted, not printed");
+    }
+}
+
+#[cfg(feature = "attest")]
+#[test]
+fn the_development_switch_is_one_exact_value() {
+    for value in ["true", "yes", "off", "2"] {
+        let (code, stderr) = run_facade(&[("LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER", value)]);
+        assert!(
+            matches!(code, Some(c) if c != 0),
+            "{value}: must exit non-zero by itself, got {code:?}\n{stderr}"
+        );
+        assert!(
+            stderr.contains("LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER"),
+            "{value}: {stderr}"
+        );
+    }
+}

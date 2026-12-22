@@ -17,7 +17,7 @@ use crate::access::{CallerPolicy, Security};
 use crate::bundle::LoadedBundle;
 use crate::config::Config;
 #[cfg(feature = "attest")]
-use crate::routes::decision_event::AttestPolicy;
+use crate::routes::decision_event::{AttestPolicy, RequesterPolicy};
 
 /// How many of the most recent grounded requests the `/health` confidence block
 /// summarises. A fixed window keeps the block O(1) in memory and makes
@@ -157,12 +157,9 @@ pub struct AppStateInner {
     /// (`LOOM_ATTEST_EXPIRY_CALLERS`). `None`: nobody, as before 2026-12-20.
     #[cfg(feature = "attest")]
     pub expiry_callers: Option<crate::access::ExpiryCallers>,
-    /// The keys that may have signed the case request an unsigned expiry
-    /// relies on (`LOOM_ATTEST_REQUESTERS`). `None` with the setting absent:
-    /// the request's signer is not checked. `None` with the setting present
-    /// means it was never loaded, and an unsigned expiry is refused.
+    /// Whose case requests this node relies on (`LOOM_ATTEST_REQUESTERS`).
     #[cfg(feature = "attest")]
-    pub attest_requesters: Option<crate::routes::decision_event::SignerRoster>,
+    pub attest_requesters: RequesterPolicy,
     /// Makes "is this decision event already ledgered, else append" one step,
     /// so two deliveries of the same event cannot both append.
     #[cfg(feature = "attest")]
@@ -237,7 +234,11 @@ impl AppState {
             #[cfg(feature = "attest")]
             expiry_callers: None,
             #[cfg(feature = "attest")]
-            attest_requesters: None,
+            attest_requesters: if config.attest_requesters.is_some() {
+                RequesterPolicy::Unloaded
+            } else {
+                RequesterPolicy::Unset
+            },
             #[cfg(feature = "attest")]
             attest_gate: tokio::sync::Mutex::new(()),
             config,
@@ -270,7 +271,13 @@ impl AppState {
         #[cfg(feature = "attest")]
         {
             inner.expiry_callers = security.expiry_callers;
-            inner.attest_requesters = security.attest_requesters;
+            if let Some(set) = security.attest_requesters {
+                inner.attest_requesters = RequesterPolicy::Listed(set);
+            } else if security.insecure_dev_trust_any_requester
+                && matches!(inner.attest_requesters, RequesterPolicy::Unset)
+            {
+                inner.attest_requesters = RequesterPolicy::AnyKeyForDevelopment;
+            }
         }
         self
     }

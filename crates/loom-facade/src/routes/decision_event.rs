@@ -252,6 +252,74 @@ pub enum AttestPolicy {
     Unloaded,
 }
 
+/// Whose kind-31402 requests this node relies on. Decided once, when the state
+/// is built. A signature proves which key signed a request and nothing about the
+/// key, so without a list the Loom vouches for no decision.
+#[derive(Debug)]
+pub enum RequesterPolicy {
+    /// `LOOM_ATTEST_REQUESTERS` is unset: a request is recorded whoever signed
+    /// it, and no case is ever `authority: "ledger"`.
+    Unset,
+    /// Only requests signed by one of these keys are accepted.
+    Listed(SignerRoster),
+    /// No list, and `LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER=1`: any key will do,
+    /// for `ledger` too. For development only.
+    AnyKeyForDevelopment,
+    /// A list is configured but was never loaded into this state: every request
+    /// is refused, and nothing recorded is vouched for.
+    Unloaded,
+}
+
+impl RequesterPolicy {
+    /// The rule in force in one word, as `GET /loom/attest/verify` and
+    /// `GET /loom/generation` state it.
+    #[must_use]
+    pub const fn rule(&self) -> &'static str {
+        match self {
+            Self::Unset => "unset",
+            Self::Listed(_) => "listed",
+            Self::AnyKeyForDevelopment => "development_any_key",
+            Self::Unloaded => "not_loaded",
+        }
+    }
+
+    /// Whether a request signed by the key written as `hex` may be recorded.
+    #[must_use]
+    pub fn admits(&self, hex: &str) -> bool {
+        match self {
+            Self::Unset | Self::AnyKeyForDevelopment => true,
+            Self::Listed(set) => set.contains_hex(hex),
+            Self::Unloaded => false,
+        }
+    }
+}
+
+/// The start-up log's sentence: which rule is in force.
+impl fmt::Display for RequesterPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unset => f.write_str(
+                "no requester list configured (LOOM_ATTEST_REQUESTERS unset): decisions are \
+                 recorded, and every case is reported with authority `relay`",
+            ),
+            Self::Listed(set) => write!(
+                f,
+                "a case request must be signed by one of the {} listed requester keys; only then \
+                 can a case be reported with authority `ledger`",
+                set.len()
+            ),
+            Self::AnyKeyForDevelopment => f.write_str(
+                "DEVELOPMENT ONLY: LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER is set, so a case is \
+                 reported with authority `ledger` whoever signed its request. Never set it on a \
+                 node anybody relies on",
+            ),
+            Self::Unloaded => f.write_str(
+                "LOOM_ATTEST_REQUESTERS is set but was not loaded: every case request is refused",
+            ),
+        }
+    }
+}
+
 /// Why a decision event was refused, in the order the checks run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -858,6 +926,31 @@ mod tests {
             check_created_at(now + 604_801, now),
             Err(Refusal::OutOfWindow(_))
         ));
+    }
+
+    #[test]
+    fn a_kept_event_is_believed_only_when_it_is_the_one_the_row_names() {
+        let kept = |kind: u64, target: &str| NostrEvent {
+            id: "ab".repeat(32),
+            pubkey: "cd".repeat(32),
+            created_at: 1,
+            kind,
+            tags: vec![["e", target, "", "supersedes"].map(str::to_owned).to_vec()],
+            content: String::new(),
+            sig: "ef".repeat(64),
+        };
+        let read = |event: &NostrEvent, id: &str, sha256: &str| {
+            supersedes_of_kept_event(&serde_json::to_value(event).expect("JSON"), id, sha256)
+        };
+        let event = kept(KIND_ACTION_RESPONSE, "one");
+        let (id, sha256) = (event.id.clone(), canonical_event_sha256(&event));
+        assert_eq!(read(&event, &id, &sha256), Some(Some("one".to_owned())));
+        // Each condition alone: another event's hash under the row's id, the
+        // row's hash under another id, and an event of another kind.
+        assert_eq!(read(&kept(KIND_ACTION_RESPONSE, "two"), &id, &sha256), None);
+        assert_eq!(read(&event, &"12".repeat(32), &sha256), None);
+        let request = kept(KIND_ACTION_REQUEST, "one");
+        assert_eq!(read(&request, &id, &canonical_event_sha256(&request)), None);
     }
 
     #[test]

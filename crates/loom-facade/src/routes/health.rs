@@ -111,6 +111,12 @@ pub struct HealthResponse {
     /// `docs/auth-and-signed-attest.md`.
     #[serde(default)]
     pub attest_exposure: Option<bool>,
+    /// Whether the nightly promotion refused the corpus's newest revision, so that
+    /// the installed generation stays: `null` when this node cannot tell. How often
+    /// and why are in the authenticated `GET /loom/generation` under `nightly`
+    /// ([`crate::nightly::NightlyStatus`]).
+    #[serde(default)]
+    pub nightly_refused: Option<bool>,
 }
 
 fn default_status() -> String {
@@ -172,12 +178,38 @@ fn shortened(text: &str) -> String {
     }
 }
 
+/// The most characters of the ontology's version IRI that `/health` carries. The
+/// producer's own (`<ontology>/sha256-12-<hex>`) is far shorter.
+const MAX_VERSION_CHARS: usize = 200;
+
+/// An IRI out of the corpus for a route that needs no token: letters, digits and
+/// `-._~:/?#@%=&+` only, any other character as `_`, cut to
+/// [`MAX_VERSION_CHARS`] and `...`.
+fn public_iri(iri: &str) -> String {
+    let mut out: String = iri
+        .chars()
+        .take(MAX_VERSION_CHARS)
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || "-._~:/?#@%=&+".contains(c) => c,
+            _ => '_',
+        })
+        .collect();
+    if iri.chars().nth(MAX_VERSION_CHARS).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// The graph status for a route that needs no token: counts, never the text of a
-/// statement. That text comes from the corpus, and nothing bounds its length.
+/// statement, and the version IRI bounded ([`public_iri`]). All of it comes from
+/// the corpus, and nothing bounds its length there.
 fn public_graph(graph: &GraphStatus) -> Value {
     let mut value = super::to_value(graph);
     if let Some(fields) = value.as_object_mut() {
         fields.remove("rejected");
+        if let Some(iri) = &graph.version_iri {
+            fields.insert("version_iri".to_owned(), json!(public_iri(iri)));
+        }
         if graph.error.is_some() {
             fields.insert(
                 "error".to_owned(),
@@ -197,6 +229,7 @@ pub(super) fn left_out(graph: &GraphStatus) -> Value {
         "partial": graph.partial,
         "rejected": graph.rejected.iter().map(|s| shortened(s)).collect::<Vec<_>>(),
         "error": graph.error.as_deref().map(shortened),
+        "version_iri": graph.version_iri.as_deref().map(shortened),
     })
 }
 
@@ -280,6 +313,7 @@ pub(super) async fn health(State(st): State<AppState>) -> Response {
         confidence: st.confidence.snapshot(),
         producer: Some(crate::producer::ProducerStatus::current()),
         attest_exposure: Some(st.attest_exposure().open_to_network),
+        nightly_refused: crate::nightly::NightlyStatus::read(&st.config).refused,
     })
     .into_response()
 }

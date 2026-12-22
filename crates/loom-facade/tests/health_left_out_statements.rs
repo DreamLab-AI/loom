@@ -112,6 +112,40 @@ async fn a_graph_that_loaded_whole_reports_no_error() {
 }
 
 #[tokio::test]
+async fn health_bounds_the_version_iri_and_the_generation_route_shows_it() {
+    let header = |iri: &str| {
+        format!(
+            "<urn:x:o> a <http://www.w3.org/2002/07/owl#Ontology> ; \
+             <http://www.w3.org/2002/07/owl#versionIRI> <{iri}> .\n"
+        )
+    };
+    let usual = "https://example.org/ontology/sha256-12-0123456789ab";
+    let env_usual = env(&header(usual));
+    assert_eq!(
+        health(&env_usual).await["graph"]["version_iri"],
+        usual,
+        "an ordinary one is as published"
+    );
+
+    let long = format!("https://example.org/{MARK}/{}", "x".repeat(200_000));
+    let env_long = env(&header(&long));
+    let answer = health(&env_long).await;
+    assert!(answer.to_string().len() < 10_000, "/health is bounded");
+    let shown = answer["graph"]["version_iri"].as_str().expect("shown");
+    assert_eq!(shown.len(), 203, "{shown}");
+    assert!(shown.ends_with("..."), "a cut is marked: {shown}");
+
+    let env_odd = env(&header("https://example.org/\u{202e}\u{4e00}/v'1"));
+    let answer = health(&env_odd).await;
+    assert_eq!(answer["graph"]["version_iri"], "https://example.org/__/v_1");
+
+    let graph = &generation(&env_long).await["graph"];
+    let shown = graph["version_iri"].as_str().expect("shown");
+    assert!(long.starts_with(shown.trim_end_matches("...")), "{shown}");
+    assert_eq!(shown.chars().count(), 303);
+}
+
+#[tokio::test]
 async fn a_service_call_spelt_like_a_prefix_label_is_refused_by_the_route() {
     let env = TestEnvBuilder::new()
         .with_graph_ttl("<urn:x:a> <urn:x:p> <urn:x:b> .")

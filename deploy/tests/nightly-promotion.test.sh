@@ -224,6 +224,7 @@ nightly "$W" STUB_ID=x
 check "tag without sha: refused" test "$RC" != 0
 check "tag without sha: clear message" grep -q "names an ontomark tag but no valid sha256" "$W/out"
 check "tag without sha: no tool ran" test ! -s "$W/stub.log"
+check "tag without sha: last-failure and the record" bash -c "grep -q '^step=ontomark pin' '$W/state/last-failure' && grep -q pin_unusable '$W/state/bundles/nightly-status.json'"
 
 # 4b. the corpus may choose the version but not the repository, nor a path-like tag or asset
 for case in "repo|ONTOMARK_RELEASE_REPO: Evil/ontomark|names release repository" \
@@ -237,6 +238,7 @@ for case in "repo|ONTOMARK_RELEASE_REPO: Evil/ontomark|names release repository"
     git -C "$W/corpus" remote set-head origin main >/dev/null 2>&1
     nightly "$W" STUB_ID=x
     check "corpus naming a bad $name: refused" bash -c "test $RC != 0 && grep -q '$msg' '$W/out' && test ! -s '$W/stub.log'"
+    check "corpus naming a bad $name: last-failure and the record" bash -c "grep -q '^step=ontomark pin' '$W/state/last-failure' && grep -q pin_unusable '$W/state/bundles/nightly-status.json'"
 done
 
 # 5. corpus revision with no workflow: falls back to the local pin
@@ -252,6 +254,35 @@ check "unlisted release: refused" test "$RC" != 0
 check "unlisted release: says which list to change" grep -q "ontomark-allowed.txt" "$W/out"
 check "unlisted release: nothing downloaded and nothing run" test ! -e "$W/stub.log.download" -a ! -e "$W/stub.log"
 check "unlisted release: last-failure names it" bash -c "grep -q '^step=ontomark pin' '$W/state/last-failure' && grep -q '^ontomark=v0.99.0' '$W/state/last-failure'"
+
+STATUS=state/bundles/nightly-status.json
+check "unlisted release: the service is told, by code" test "$(cat "$W/$STATUS" 2>/dev/null)" = '{"refusals":1,"code":"release_not_allowed"}'
+check "unlisted release: the record names nothing the corpus chose" bash -c "test -s '$W/$STATUS' && ! grep -q 'v0.99.0' '$W/$STATUS'"
+check "unlisted release: the service's user can read it" test "$(stat -c %a "$W/$STATUS" 2>/dev/null)" = 644
+nightly "$W" STUB_ID=x
+check "unlisted release, again: counted" test "$(cat "$W/$STATUS" 2>/dev/null)" = '{"refusals":2,"code":"release_not_allowed"}'
+echo 'damaged' >"$W/$STATUS"; nightly "$W" STUB_ID=x
+check "a damaged record is replaced" test "$(cat "$W/$STATUS")" = '{"refusals":1,"code":"release_not_allowed"}'
+# a failure before the pin is read says nothing about the refusal
+mv "$W/origin.git" "$W/away.git"; nightly "$W" STUB_ID=x; mv "$W/away.git" "$W/origin.git"
+check "a failed fetch leaves the record" grep -q release_not_allowed "$W/$STATUS"
+corpus_pin v0.15.0 "$NEW_SHA"; mkdir -p "$W/state/ontomark/v0.15.0"; cp "$W/stub-new" "$W/state/ontomark/v0.15.0/ontomark"
+nightly "$W" STUB_ID=new STUB_FAIL=1
+check "an accepted release clears the record, even when its build fails" test "$RC" != 0 -a ! -e "$W/$STATUS" -a -e "$W/state/last-failure"
+
+# the corpus goes back to what is installed: nothing is refused any more
+new_world reverted ""; corpus_pin v0.99.0 "$NEW_SHA"
+nightly "$W" STUB_ID=x
+check "before the corpus goes back: refused" test -e "$W/$STATUS" -a -e "$W/state/last-failure"
+printf '#!/usr/bin/env bash\necho "{\\"generation\\":\\"visionGraph@%s\\"}"\n' "$(git -C "$W/corpus" rev-parse HEAD)" >"$W/home/target/release/reload_published_generation"
+nightly "$W" STUB_ID=x
+check "already installed: exits 0 and clears both records" test "$RC" = 0 -a ! -e "$W/$STATUS" -a ! -e "$W/state/last-failure"
+
+# a line taken out of use by a comment allows nothing
+new_world commented ""; corpus_pin v0.15.0 "$NEW_SHA"
+sed -i 's/^v0.15.0/# v0.15.0/' "$W/home/deploy/ontomark-allowed.txt"
+nightly "$W" STUB_ID=x PATH="$T/withgh:$PATH" STUB_DOWNLOAD="$W/stub-new"
+check "commented-out release: refused" bash -c "test $RC != 0 && test ! -e '$W/stub.log'"
 
 # a listed tag with another digest: a tool of the corpus author's own, hash and all
 new_world otherhash ""
@@ -294,6 +325,7 @@ for via in gh curl; do
     nightly "$W" STUB_ID=x PATH="$path" STUB_DOWNLOAD="$W/stub-local"
     check "download by $via: another sha256 is refused" \
         bash -c "test $RC != 0 && grep -q 'does not match the pinned sha256' '$W/out'"
+    check "download by $via: last-failure and the record" bash -c "grep -q '^step=ontomark download' '$W/state/last-failure' && grep -q download_mismatch '$W/state/bundles/nightly-status.json'"
     check "download by $via: and neither run nor kept" \
         bash -c "test ! -e '$W/stub.log' && test ! -e '$W/state/ontomark/v0.15.0/ontomark' && ! ls -A '$W/state/ontomark' | grep -q '^\.download'"
 done
@@ -329,9 +361,45 @@ for link in file directory dangling; do
     nightly "$W" STUB_ID=new
     check "profile through a symbolic link ($link): refused, nothing built" \
         bash -c "test $RC != 0 && grep -q 'symbolic link' '$W/out' && test ! -s '$W/stub.log'"
+    check "profile through a symbolic link ($link): last-failure and the record" \
+        bash -c "grep -q '^step=build profile' '$W/state/last-failure' && grep -q 'symbolic link' '$W/state/last-failure' && grep -q profile_link '$W/state/bundles/nightly-status.json'"
+    rm -f "$W/state/last-failure" "$W/state/bundles/nightly-status.json"
 done
 
-# 10. the shipped list is well formed and holds the shipped fallback pin
+# 10. every run says when it started and how it ended
+last() { # last WORLD FIELD-VALUE: the run record of WORLD holds it, whole and well formed
+    grep -qxE '\{"started_at":[0-9]+,"result":"[a-z]+","ok_at":([0-9]+|null)\}' "$1/state/bundles/nightly-last-run.json" \
+        && grep -qF -- "$2" "$1/state/bundles/nightly-last-run.json"
+}
+new_world runs ""; corpus_pin v0.99.0 "$NEW_SHA"
+began="$(date +%s)"; nightly "$W" STUB_ID=x
+check "run record: refused, never ok" last "$W" '"result":"refused","ok_at":null'
+at="$(sed -n -E 's/.*"started_at":([0-9]+).*/\1/p' "$W/state/bundles/nightly-last-run.json" 2>/dev/null)"
+check "run record: when it started" test "${at:-0}" -ge "$began" -a "${at:-0}" -le "$(date +%s)"
+check "run record: the service's user can read it" test "$(stat -c %a "$W/state/bundles/nightly-last-run.json" 2>/dev/null)" = 644
+corpus_pin v0.15.0 "$NEW_SHA"; mkdir -p "$W/state/ontomark/v0.15.0"; cp "$W/stub-new" "$W/state/ontomark/v0.15.0/ontomark"
+sed "s|^echo \"STDOUT|cp '$W/state/bundles/nightly-last-run.json' '$W/during'; &|" -i "$W/state/ontomark/v0.15.0/ontomark"
+sed -i "s/$NEW_SHA/$(sha_of "$W/state/ontomark/v0.15.0/ontomark")/" "$W/home/deploy/ontomark-allowed.txt"
+corpus_pin v0.15.0 "$(sha_of "$W/state/ontomark/v0.15.0/ontomark")"
+nightly "$W" STUB_ID=new
+check "run record: running while it builds" grep -q '"result":"running"' "$W/during"
+check "run record: installed" bash -c "test $RC = 0 && grep -qE '\"result\":\"installed\",\"ok_at\":[0-9]+' '$W/state/bundles/nightly-last-run.json'"
+check "run record: the scratch directory is still removed" bash -c "! ls -A '$W/state/bundles' | grep -q '^\.build'"
+ok_at="$(sed -n -E 's/.*("ok_at":[0-9]+).*/\1/p' "$W/state/bundles/nightly-last-run.json" 2>/dev/null)"
+nightly "$W" STUB_ID=new STUB_FAIL=1
+check "run record: a failed build keeps when it last went well" last "$W" "\"result\":\"failed\",${ok_at:-none}"
+mv "$W/origin.git" "$W/away.git"; nightly "$W" STUB_ID=x; mv "$W/away.git" "$W/origin.git"
+check "run record: a failed fetch" last "$W" '"result":"failed"'
+mv "$W/home/target/release/promote_generation" "$W/pg"; rm "$W/state/bundles/nightly-last-run.json"
+nightly "$W" STUB_ID=x; mv "$W/pg" "$W/home/target/release/promote_generation"
+check "run record: a missing tool" last "$W" '"result":"failed"'
+( exec 9>"$W/state/nightly.lock"; flock -n 9; nightly "$W" STUB_ID=x )
+check "run record: another run holds the lock" last "$W" '"result":"locked"'
+printf '#!/usr/bin/env bash\necho "{\\"generation\\":\\"visionGraph@%s\\"}"\n' "$(git -C "$W/corpus" rev-parse HEAD)" >"$W/home/target/release/reload_published_generation"
+nightly "$W" STUB_ID=x
+check "run record: already installed" bash -c "test $RC = 0 && grep -qE '\"result\":\"current\",\"ok_at\":[0-9]+' '$W/state/bundles/nightly-last-run.json'"
+
+# 11. the shipped list is well formed and holds the shipped fallback pin
 # shellcheck source=deploy/ontomark-release.env
 source "$DEPLOY/ontomark-release.env"
 check "shipped list: every entry is a tag, an asset and a sha256" \

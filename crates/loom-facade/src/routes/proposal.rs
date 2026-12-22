@@ -3,20 +3,21 @@
 //!
 //! The contract has one author, the crate `nostr-bbs-core` of the public
 //! repository `DreamLab-AI/nostr-rust-forum`. This module restates the few
-//! rules the ledger route needs, because no published release has them: the
-//! newest, `1.0.0-beta.24`, was cut before `decision_adopts_proposal` and
-//! `expired_proposal_refusal` were added, and depending on it for the rest
-//! would add 38 packages to the lockfile, a C library among them. The forum's own shared vectors are run
-//! against this module through the real route (`tests/decision_proposal.rs`), and
-//! the vector files are pinned by commit and SHA-256. When a release carries the
-//! functions, replace this module with calls to it.
+//! rules the ledger route needs. The first release with all of them is
+//! `1.0.0-beta.26`; depending on the crate would add its whole dependency tree, a
+//! C library included, to the lockfile for a few pure functions. The forum's own
+//! shared vectors are run against this module through the real route
+//! (`tests/decision_proposal.rs`), and the vector files are pinned by commit and
+//! SHA-256 ([`CONTRACT_REVISION`], [`CONTRACT_COMMIT`]).
 //!
 //! | Here | In `nostr-bbs-core` |
 //! |---|---|
 //! | [`SignedAction`] | `governance::broker::DecisionOutcome` |
 //! | [`adopts`] | `ontology_governance::decision_adopts_proposal` |
+//! | [`opposes`] | `ontology_governance::decision_level_refusal` |
 //! | [`is_late`] | `governance::expired_proposal_refusal` |
 //! | [`Proposal::read`] | `ontology_governance::proposal_expiry_refusal` |
+//! | [`forum_instant`] | `ontology_governance::parse_rfc3339_utc` |
 //! | [`request_link`] | `relay_do::receipts::correlate` (the relay's own) |
 //!
 //! Pure: no clock, no ledger, no signature check.
@@ -25,6 +26,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::attest::DecisionOutcome;
+
+/// The revision of the forum's governance contract this module was checked
+/// against, by its shared vectors.
+pub const CONTRACT_REVISION: &str = "1.1";
+/// The commit of `DreamLab-AI/nostr-rust-forum` those vectors come from.
+pub const CONTRACT_COMMIT: &str = "138f63a8dc64356ed19ce0b0d0875ee2e7b8fab6";
 
 /// The panel whose requests propose changes to the ontology.
 const ONTOLOGY_PANEL: &str = "ontology-governance";
@@ -105,6 +112,19 @@ fn is_demotion(level: &str) -> Option<bool> {
         "demotion" => Some(true),
         _ => None,
     }
+}
+
+/// Whether `action` is a `promote` or `demote` that a proposal of `level` cannot
+/// be adopted by, which the relay refuses to store
+/// (`blocked: decision_level_mismatch`, contract amendment 1.1). A proposal with
+/// no `level` is not judged, nor is another verb or the subject.
+#[must_use]
+pub fn opposes(action: &str, level: Option<&str>) -> bool {
+    level.is_some_and(|level| match action {
+        "promote" => is_demotion(level) != Some(false),
+        "demote" => is_demotion(level) != Some(true),
+        _ => false,
+    })
 }
 
 /// Whether a decision adopts a proposal of `level` about `subject`, so that it
@@ -188,16 +208,82 @@ pub fn request_link(tags: &[Vec<String>]) -> Option<&str> {
         .or_else(|| marked(""))
 }
 
-/// The Unix second a proposal's `stale_after` names: whole seconds, or an RFC
-/// 3339 date and time with an offset.
+/// The Unix second a proposal's `stale_after` names: whole seconds, or a date and
+/// time the forum reads ([`forum_instant`]).
 fn instant(raw: &Value) -> Option<i64> {
     if let Some(seconds) = raw.as_i64() {
         return Some(seconds);
     }
-    parse_rfc3339(raw.as_str()?)
+    forum_instant(raw.as_str()?)
 }
 
-/// An RFC 3339 date and time with an offset, in Unix seconds.
+/// The Julian day of 1970-01-01.
+const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
+
+/// A date and time in Unix seconds, for exactly the spellings the forum accepts
+/// in `stale_after`: the relay enforces the deadline it reads, so the Loom must
+/// read the same one.
+///
+/// `YYYY-MM-DD`, then `T`, `t` or a space, then `HH:MM:SS` with the second up to
+/// 60, an optional fraction (dropped), and `Z`, `z` or `±HH:MM`. Without an
+/// offset the instant is not known, so there is none. Wider than RFC 3339 in the
+/// second 60 at any minute. The two numbers of an offset are read by `i64`'s own parser, as the
+/// forum reads them, so each may itself carry a sign.
+#[must_use]
+pub fn forum_instant(text: &str) -> Option<i64> {
+    let head = text.get(..19)?.as_bytes();
+    let shaped = head.iter().enumerate().all(|(i, c)| match i {
+        4 | 7 => *c == b'-',
+        10 => matches!(c, b'T' | b't' | b' '),
+        13 | 16 => *c == b':',
+        _ => c.is_ascii_digit(),
+    });
+    if !shaped {
+        return None;
+    }
+    let number = |from: usize, to: usize| text[from..to].parse::<i64>().ok();
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let month = time::Month::try_from(u8::try_from(number(5, 7)?).ok()?).ok()?;
+    let date = time::Date::from_calendar_date(
+        i32::try_from(number(0, 4)?).ok()?,
+        month,
+        u8::try_from(number(8, 10)?).ok()?,
+    )
+    .ok()?;
+
+    let mut rest = &text[19..];
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == fraction.len() {
+            return None;
+        }
+    }
+    let offset = match rest.as_bytes() {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let hours: i64 = rest.get(1..3)?.parse().ok()?;
+            let minutes: i64 = rest.get(4..6)?.parse().ok()?;
+            if hours > 23 || minutes > 59 {
+                return None;
+            }
+            let seconds = hours * 3_600 + minutes * 60;
+            if *sign == b'-' {
+                -seconds
+            } else {
+                seconds
+            }
+        }
+        _ => return None,
+    };
+    let days = i64::from(date.to_julian_day() - UNIX_EPOCH_JULIAN_DAY);
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second - offset)
+}
+
+/// An RFC 3339 date and time with an offset, in Unix seconds: the rule for the
+/// caller's own `at`.
 #[must_use]
 pub fn parse_rfc3339(text: &str) -> Option<i64> {
     time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
@@ -250,8 +336,8 @@ pub struct Proposal {
     pub event_id: String,
     /// The key that signed it, lower-case hex.
     pub signed_by: String,
-    /// Whether that key was matched against `LOOM_ATTEST_REQUESTERS`. `false`
-    /// when none is configured: any key can sign a request.
+    /// Whether that key was matched against `LOOM_ATTEST_REQUESTERS` when the row
+    /// was written. `false` when none was configured: any key can sign a request.
     pub signer_checked: bool,
     /// The request's `level` tag: `content`, `schema` or `demotion` are the ones
     /// a decision can adopt. `null` when it carries none.
@@ -269,9 +355,11 @@ impl Proposal {
     /// or a value too long to record.
     ///
     /// # Errors
-    /// When `stale_after` is declared and cannot be read, is given only inside
-    /// `fields`, or comes without a `level` tag; or when the level or the
-    /// subject is longer than the ledger records.
+    /// With a `level` tag, when the content is not a JSON object, or it declares
+    /// an expiry (`stale_after` or the misspelt `staleAfter`, at the top level or
+    /// inside `fields`) and no top-level `stale_after` can be read. Without one,
+    /// when it declares an expiry at all. Or when the level or the subject is
+    /// longer than the ledger records.
     pub fn read(
         event_id: &str,
         signed_by: &str,
@@ -280,22 +368,30 @@ impl Proposal {
     ) -> Result<Self, String> {
         let content: Value = serde_json::from_str(content).unwrap_or(Value::Null);
         let level = tag(tags, "level");
-        let declared = content.get("stale_after");
-        let nested = content
-            .get("fields")
-            .is_some_and(|fields| fields.get("stale_after").is_some());
-        let stale_after = declared.and_then(instant);
-        if level.is_none() && declared.is_some() {
+        if level.is_some() && !content.is_object() {
             return Err(
-                "the request event declares a stale_after but carries no `level` tag, so the \
+                "the request event has a `level` tag and its content is not a JSON object, so \
+                 the forum relay refuses it"
+                    .to_owned(),
+            );
+        }
+        let declared = [Some(&content), content.get("fields")]
+            .into_iter()
+            .flatten()
+            .any(|o| o.get("stale_after").is_some() || o.get("staleAfter").is_some());
+        let stale_after = content.get("stale_after").and_then(instant);
+        if level.is_none() && declared {
+            return Err(
+                "the request event declares an expiry but carries no `level` tag, so the \
                  forum relay refuses it"
                     .to_owned(),
             );
         }
-        if level.is_some() && (declared.is_some() || nested) && stale_after.is_none() {
+        if declared && stale_after.is_none() {
             return Err(
-                "the request event's content carries no stale_after this service can read \
-                 (Unix seconds, or RFC 3339 with an offset, at the top level)"
+                "the request event declares an expiry the forum relay cannot read, so the relay \
+                 refuses it: it must be `stale_after`, at the top level, in whole Unix seconds \
+                 or as a date and time with an offset, such as 2026-10-06T00:00:00Z"
                     .to_owned(),
             );
         }
@@ -411,6 +507,73 @@ mod tests {
             tags(&[&["d", "case"], &["e"]]),
         ] {
             assert_eq!(request_link(&none), None);
+        }
+    }
+
+    /// The forum's own cases (`rfc3339_handles_offsets_fractions_and_leap_years`,
+    /// `rfc3339_refuses_multibyte_input_without_panicking`) and its edges.
+    #[test]
+    fn a_deadline_is_read_for_exactly_the_spellings_the_forum_reads() {
+        const NOON: i64 = 1_790_078_400;
+        for (text, want) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("0000-03-01T00:00:00Z", -62_162_035_200),
+            ("9999-12-31T23:59:60Z", 253_402_300_800),
+            ("2026-09-22T12:00:00Z", NOON),
+            ("2026-09-22t12:00:00z", NOON),
+            ("2026-09-22 12:00:00Z", NOON),
+            ("2026-09-22T12:00:00.123456789012Z", NOON),
+            ("2026-09-22T11:59:60Z", NOON),
+            ("2026-09-22T13:00:00+01:00", NOON),
+            ("2026-09-22T11:00:00-01:00", NOON),
+            ("2026-09-22T12:00:00-00:00", NOON),
+            ("2026-09-22T13:00:00++1:00", NOON),
+            ("2026-09-22T13:00:00--1:00", NOON),
+            ("2024-02-29T00:00:00Z", 1_709_164_800),
+        ] {
+            assert_eq!(forum_instant(text), Some(want), "{text:?}");
+        }
+        for text in [
+            "",
+            "soon",
+            "1790078400",
+            "2026-09-22",
+            "2026-09-22T12:00Z",
+            "2026-09-22T12:00:00",
+            "2026-09-22T12:00:00.123",
+            "2026-09-22T12:00:0",
+            "2026-09-22_12:00:00Z",
+            "2026/09/22T12:00:00Z",
+            "2026-09-22T12.00.00Z",
+            "+026-09-22T12:00:00Z",
+            " 2026-09-22T12:00:00Z",
+            "2026-09-22T12:00:00Z ",
+            "2026-09-22T12:00:00 Z",
+            "2026-09-22T12:00:00.",
+            "2026-09-22T12:00:00.Z",
+            "2026-09-22T12:00:00,5Z",
+            "2026-09-22T12:00:00+1:00",
+            "2026-09-22T12:00:00+0100",
+            "2026-09-22T12:00:00+01",
+            "2026-09-22T12:00:00+24:00",
+            "2026-09-22T12:00:00+01:60",
+            "2026-09-22T12:00:00ZZ",
+            "2026-09-22T24:00:00Z",
+            "2026-09-22T12:60:00Z",
+            "2026-09-22T12:00:61Z",
+            "2026-13-01T00:00:00Z",
+            "2026-00-01T00:00:00Z",
+            "2026-09-00T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2026-09-22T12:00:0\u{e9}",
+            "2026-09-22T12:00:0\u{e9}Z",
+            "2026-09-22T12:00:\u{20ac}0Z",
+            "2026-09-22T12:00:00\u{20ac}",
+            "2026-09-22T12:00:00.1\u{20ac}",
+            "2026-09-22T12:00:00+0\u{20ac}:00",
+        ] {
+            assert_eq!(forum_instant(text), None, "{text:?}");
         }
     }
 
