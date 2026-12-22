@@ -34,6 +34,91 @@ use super::attest::DecisionOutcome;
 
 /// The forum's `ActionResponse` kind: a human's signed decision on a case.
 pub const KIND_ACTION_RESPONSE: u64 = 31403;
+/// The forum's `ActionRequest` kind: the agent's request for a decision,
+/// whose content is the `PatchProposal` with its `stale_after` (contract C4).
+pub const KIND_ACTION_REQUEST: u64 = 31402;
+
+/// How far an event's `created_at` may lie from the relay's clock: seven days.
+/// The forum relay's bound, `MAX_CREATED_AT_DRIFT_SECS` (nostr-rust-forum
+/// 6cb84b88, `nostr-bbs-core/src/event.rs:28`), applied by its
+/// `timestamp_drift_ok` (`relay_do/nip_handlers.rs:2277-2282`) as
+/// `now.abs_diff(created_at) <= bound` at the relay's receipt time.
+pub const MAX_CREATED_AT_DRIFT_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Whether the relay can have accepted an event dated `created_at`, as far as
+/// the Loom can tell at `now` (both Unix seconds).
+///
+/// The relay checked `|created_at - t|` at its own receipt time `t <= now`. An
+/// event dated more than seven days AHEAD of `now` was ahead of every `t`, so
+/// the relay can never have accepted it. One dated more than seven days in the
+/// PAST may have been accepted on time and be reaching the Loom late (a
+/// backfill, a rebuilt ledger, a replay), so it is not refused. Pure, so a
+/// test supplies `now`.
+#[must_use]
+pub fn created_at_in_window(created_at: u64, now: u64) -> bool {
+    created_at <= now.saturating_add(MAX_CREATED_AT_DRIFT_SECS)
+}
+
+/// Refuse a decision event the relay can never have accepted for its date.
+///
+/// # Errors
+/// [`Refusal::OutOfWindow`] when `created_at` is more than
+/// [`MAX_CREATED_AT_DRIFT_SECS`] after `now`.
+pub fn check_created_at(created_at: u64, now: u64) -> Result<(), Refusal> {
+    if created_at_in_window(created_at, now) {
+        Ok(())
+    } else {
+        Err(Refusal::OutOfWindow(format!(
+            "the decision event's created_at ({created_at}) is more than {MAX_CREATED_AT_DRIFT_SECS} \
+             seconds (seven days) ahead of this service's clock ({now}); the forum relay refuses \
+             such an event at any time, so the Loom does not ledger it"
+        )))
+    }
+}
+
+/// The decision a superseding kind-31403 names: the id in the first `e` tag
+/// whose fourth element is `supersedes`, read as the relay reads it
+/// (`extract_supersedes_target` over `extract_e_tag_with_marker`,
+/// nostr-rust-forum 6cb84b88, `nostr-bbs-core/src/governance.rs:1378-1392`):
+/// `["e", <event id>, <relay hint>, "supersedes"]`. A marker anywhere else, or
+/// on another tag name, is not a supersession.
+#[must_use]
+pub fn supersedes_target(tags: &[Vec<String>]) -> Option<&str> {
+    tags.iter()
+        .find(|tag| {
+            tag.first().map(String::as_str) == Some("e")
+                && tag.get(3).map(String::as_str) == Some("supersedes")
+        })
+        .and_then(|tag| tag.get(1))
+        .map(String::as_str)
+}
+
+/// The `supersedes` target of a signed decision event kept in a ledger row, or
+/// `None` when the row's own record does not vouch for it.
+///
+/// A row written before the Loom recorded `event_supersedes` can keep the
+/// complete event beside it. The kept event is believed only when it is the
+/// event the row records: the same id and the same `event_sha256`
+/// ([`canonical_event_sha256`]), and a kind-31403. The outer `Option` says
+/// whether the kept event could be used; the inner one is the target (`None`
+/// for a first-order decision). The signature was checked when the row was
+/// written, and the id and hash pin every field of the event, so it is not
+/// checked again.
+#[must_use]
+pub fn supersedes_of_kept_event(
+    kept: &Value,
+    event_id: &str,
+    event_sha256: &str,
+) -> Option<Option<String>> {
+    let event: NostrEvent = serde_json::from_value(kept.clone()).ok()?;
+    if event.kind != KIND_ACTION_RESPONSE
+        || event.id != event_id
+        || canonical_event_sha256(&event) != event_sha256
+    {
+        return None;
+    }
+    Some(supersedes_target(&event.tags).map(str::to_owned))
+}
 
 /// The public keys whose decisions the ledger accepts.
 #[derive(Clone, PartialEq, Eq)]
@@ -164,17 +249,23 @@ pub enum Refusal {
     /// `decision_event` is absent or is not a well-formed Nostr event (422).
     Malformed(String),
     /// The id is not the hash of the event, or the signature is not valid (401).
-    Unverified(&'static str),
+    Unverified(String),
     /// The event is genuine but does not authorise this attestation: wrong
     /// kind, signer not on the roster, or it says something else (403).
     NotAuthorised(String),
+    /// The event is genuine and authorised but dated more than seven days ahead
+    /// of this service's clock, which the forum relay can never have accepted
+    /// (422).
+    OutOfWindow(String),
 }
 
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Malformed(why) | Self::NotAuthorised(why) => f.write_str(why),
-            Self::Unverified(why) => f.write_str(why),
+            Self::Malformed(why)
+            | Self::NotAuthorised(why)
+            | Self::Unverified(why)
+            | Self::OutOfWindow(why) => f.write_str(why),
         }
     }
 }
@@ -203,6 +294,9 @@ pub struct VerifiedDecision {
     pub created_at: u64,
     /// The `action` the human signed, verbatim.
     pub action: String,
+    /// The decision event this one supersedes, from its `supersedes`-marked
+    /// `e` tag ([`supersedes_target`]); `None` for a first-order decision.
+    pub supersedes: Option<String>,
 }
 
 /// A Nostr event's seven fields, in NIP-01 order. Extra fields a relay or a
@@ -231,7 +325,7 @@ pub fn verify(
     roster: &SignerRoster,
     claim: &Claim<'_>,
 ) -> Result<VerifiedDecision, Refusal> {
-    let (event, pubkey) = verify_integrity(event)?;
+    let (event, pubkey) = verify_integrity(event, "decision_event")?;
 
     if event.kind != KIND_ACTION_RESPONSE {
         return Err(Refusal::NotAuthorised(format!(
@@ -246,8 +340,10 @@ pub fn verify(
         )));
     }
     let action = check_binding(&event, claim)?;
+    let supersedes = supersedes_target(&event.tags).map(str::to_owned);
 
     Ok(VerifiedDecision {
+        supersedes,
         event_sha256: canonical_event_sha256(&event),
         event_id: event.id,
         pubkey: event.pubkey,
@@ -258,28 +354,143 @@ pub fn verify(
 
 /// Steps one to three: the event is well-formed, its id is the hash of its
 /// serialisation, and its signature is valid for its own public key.
-fn verify_integrity(event: &Value) -> Result<(NostrEvent, [u8; 32]), Refusal> {
+/// `field` names the request field the event came in, for the messages.
+fn verify_integrity(event: &Value, field: &str) -> Result<(NostrEvent, [u8; 32]), Refusal> {
     let event: NostrEvent = serde_json::from_value(event.clone())
-        .map_err(|e| Refusal::Malformed(format!("decision_event is not a Nostr event: {e}")))?;
+        .map_err(|e| Refusal::Malformed(format!("{field} is not a Nostr event: {e}")))?;
     let id: [u8; 32] = lower_hex(&event.id)
-        .ok_or_else(|| Refusal::Malformed("decision_event.id is not 64 lower-case hex".into()))?;
-    let pubkey: [u8; 32] = lower_hex(&event.pubkey).ok_or_else(|| {
-        Refusal::Malformed("decision_event.pubkey is not 64 lower-case hex".into())
-    })?;
+        .ok_or_else(|| Refusal::Malformed(format!("{field}.id is not 64 lower-case hex")))?;
+    let pubkey: [u8; 32] = lower_hex(&event.pubkey)
+        .ok_or_else(|| Refusal::Malformed(format!("{field}.pubkey is not 64 lower-case hex")))?;
     let sig: [u8; 64] = lower_hex(&event.sig)
-        .ok_or_else(|| Refusal::Malformed("decision_event.sig is not 128 lower-case hex".into()))?;
+        .ok_or_else(|| Refusal::Malformed(format!("{field}.sig is not 128 lower-case hex")))?;
 
     if nip01_id(&event) != id {
-        return Err(Refusal::Unverified(
-            "decision_event.id is not the hash of the event",
-        ));
+        return Err(Refusal::Unverified(format!(
+            "{field}.id is not the hash of the event"
+        )));
     }
     if !schnorr_valid(&pubkey, &id, &sig) {
-        return Err(Refusal::Unverified(
-            "decision_event.sig is not a valid signature by decision_event.pubkey",
-        ));
+        return Err(Refusal::Unverified(format!(
+            "{field}.sig is not a valid signature by {field}.pubkey"
+        )));
     }
     Ok((event, pubkey))
+}
+
+/// A case's kind-31402 request that passed [`verify_case_request`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaseRequest {
+    /// The request event's id, lower-case hex.
+    pub event_id: String,
+    /// The key that signed the request event, lower-case hex. Proven only to
+    /// have signed these bytes; nothing says it is a proposer or that the
+    /// relay holds the event.
+    pub pubkey: String,
+    /// The proposal's `stale_after` as written (RFC 3339 text, or Unix
+    /// seconds as a number rendered in decimal).
+    pub stale_after: String,
+    /// The same instant in Unix seconds.
+    pub stale_after_unix: i64,
+}
+
+/// Verify `event` as the signed kind-31402 request of `case_id`, and read the
+/// deadline its `PatchProposal` content carries.
+///
+/// The order: well-formed; id equals the NIP-01 hash; BIP-340 signature valid
+/// for the event's own key; kind 31402; exactly one `d` tag, equal to
+/// `case_id` and to `digest` (contract C5); a `stale_after` this parser vouches
+/// for.
+///
+/// # What this does and does not prove
+/// It proves that the bytes presented are a well-formed, correctly signed
+/// kind-31402 whose `d` tag is this case and whose content states a deadline.
+/// It does **not** prove who the signer is, that the signer is a proposer, that
+/// the relay holds the event, or that the case exists anywhere: anybody can
+/// sign such an event with a fresh key for any case id and any deadline, and
+/// the caller that presents it chose what it presented. This function checks
+/// the signer against nothing; [`CaseRequest::pubkey`] reports it so the route
+/// can match it against the operator's `LOOM_ATTEST_REQUESTERS` set when one is
+/// configured, and so the ledger row can say which key it was.
+///
+/// `stale_after` is read as the forum reads it (nostr-bbs-core
+/// `stale_after_from_content`): an integer is Unix seconds; a string must be
+/// RFC 3339 with an offset. Anything else is refused rather than guessed,
+/// because a guessed deadline closes a case a human was still looking at.
+///
+/// # Errors
+/// The first [`Refusal`] met: [`Refusal::Malformed`] (422) for a missing or
+/// unreadable event or deadline, [`Refusal::Unverified`] (401),
+/// [`Refusal::NotAuthorised`] (403) for the wrong kind or case.
+pub fn verify_case_request(
+    event: Option<&Value>,
+    case_id: &str,
+    digest: &str,
+) -> Result<CaseRequest, Refusal> {
+    let event = event.ok_or_else(|| {
+        Refusal::Malformed(
+            "request_event is required for an unsigned expiry: the case's complete signed \
+             kind-31402 request, whose content carries stale_after"
+                .to_owned(),
+        )
+    })?;
+    let (event, _) = verify_integrity(event, "request_event")?;
+    if event.kind != KIND_ACTION_REQUEST {
+        return Err(Refusal::NotAuthorised(format!(
+            "the request event is kind {}, not {KIND_ACTION_REQUEST}",
+            event.kind
+        )));
+    }
+    let d = single_d_tag(&event)?;
+    if d != case_id {
+        return Err(Refusal::NotAuthorised(
+            "case_id is not the request event's `d` tag".to_owned(),
+        ));
+    }
+    if digest_key(d) != digest_key(digest) {
+        return Err(Refusal::NotAuthorised(
+            "digest is not the request event's `d` tag".to_owned(),
+        ));
+    }
+    let unreadable = || {
+        Refusal::Malformed(
+            "the request event's content carries no stale_after this service can read \
+             (Unix seconds, or RFC 3339 with an offset)"
+                .to_owned(),
+        )
+    };
+    let content: Value = serde_json::from_str(&event.content).map_err(|_| unreadable())?;
+    let raw = content.get("stale_after").ok_or_else(unreadable)?;
+    let (stale_after, stale_after_unix) = if let Some(n) = raw.as_i64() {
+        (n.to_string(), n)
+    } else {
+        let text = raw.as_str().ok_or_else(unreadable)?;
+        let parsed =
+            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+                .map_err(|_| unreadable())?;
+        (text.to_owned(), parsed.unix_timestamp())
+    };
+    Ok(CaseRequest {
+        event_id: event.id,
+        pubkey: event.pubkey,
+        stale_after,
+        stale_after_unix,
+    })
+}
+
+/// The one `d` tag of `event`.
+fn single_d_tag(event: &NostrEvent) -> Result<&str, Refusal> {
+    let mut d_tags = event
+        .tags
+        .iter()
+        .filter(|tag| tag.first().map(String::as_str) == Some("d"))
+        .map(|tag| tag.get(1).map_or("", String::as_str));
+    match (d_tags.next(), d_tags.next()) {
+        (Some(d), None) => Ok(d),
+        _ => Err(Refusal::NotAuthorised(
+            "the event must carry exactly one `d` tag".to_owned(),
+        )),
+    }
 }
 
 /// Decode exactly `N` bytes of lower-case hex. NIP-01 fixes the case, and an
@@ -530,7 +741,8 @@ mod tests {
     fn published_nostr_events_verify() {
         for event in [rust_nostr_sample_event(), rust_nostr_tagged_event()] {
             let id = event["id"].as_str().expect("id").to_owned();
-            let (parsed, _) = verify_integrity(&event).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let (parsed, _) =
+                verify_integrity(&event, "decision_event").unwrap_or_else(|e| panic!("{id}: {e}"));
             assert_eq!(parsed.id, id);
         }
     }
@@ -540,9 +752,9 @@ mod tests {
         let mut edited = rust_nostr_sample_event();
         edited["content"] = json!("test!");
         assert_eq!(
-            verify_integrity(&edited).map(|_| ()),
+            verify_integrity(&edited, "decision_event").map(|_| ()),
             Err(Refusal::Unverified(
-                "decision_event.id is not the hash of the event"
+                "decision_event.id is not the hash of the event".to_owned()
             ))
         );
 
@@ -551,9 +763,9 @@ mod tests {
         let flipped = if sig.ends_with('2') { "3" } else { "2" };
         resigned["sig"] = json!(format!("{}{flipped}", &sig[..127]));
         assert_eq!(
-            verify_integrity(&resigned).map(|_| ()),
+            verify_integrity(&resigned, "decision_event").map(|_| ()),
             Err(Refusal::Unverified(
-                "decision_event.sig is not a valid signature by decision_event.pubkey"
+                "decision_event.sig is not a valid signature by decision_event.pubkey".to_owned()
             ))
         );
     }
@@ -609,7 +821,10 @@ mod tests {
 
         for (what, event) in cases {
             assert!(
-                matches!(verify_integrity(&event), Err(Refusal::Malformed(_))),
+                matches!(
+                    verify_integrity(&event, "decision_event"),
+                    Err(Refusal::Malformed(_))
+                ),
                 "{what} should be malformed"
             );
         }
@@ -676,5 +891,44 @@ mod tests {
         );
         assert_eq!(signed_action("approved, thanks"), None);
         assert_eq!(signed_action(r#"{"action":7}"#), None);
+    }
+
+    #[test]
+    fn only_a_date_more_than_seven_days_ahead_is_out_of_window() {
+        let now = 1_797_000_000;
+        assert_eq!(MAX_CREATED_AT_DRIFT_SECS, 604_800);
+        assert!(created_at_in_window(now, now));
+        assert!(created_at_in_window(now + 604_800, now));
+        assert!(!created_at_in_window(now + 604_801, now));
+        assert!(!created_at_in_window(4_000_000_000, now));
+        // The past is never refused: the relay may have accepted it on time.
+        assert!(created_at_in_window(now - 604_801, now));
+        assert!(created_at_in_window(now - 30 * 86_400, now));
+        assert!(created_at_in_window(0, now));
+        assert!(check_created_at(now, now).is_ok());
+        assert!(matches!(
+            check_created_at(now + 604_801, now),
+            Err(Refusal::OutOfWindow(_))
+        ));
+    }
+
+    #[test]
+    fn the_supersedes_marker_is_the_fourth_element_of_the_first_marked_e_tag() {
+        let tag = |parts: &[&str]| parts.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+        let marked = vec![
+            tag(&["d", "case"]),
+            tag(&["e", "request"]),
+            tag(&["e", "target", "", "supersedes"]),
+            tag(&["e", "later", "", "supersedes"]),
+        ];
+        assert_eq!(supersedes_target(&marked), Some("target"));
+        assert_eq!(supersedes_target(&[tag(&["d", "case"])]), None);
+        // The marker is the fourth element, on an `e` tag.
+        assert_eq!(supersedes_target(&[tag(&["e", "x", "supersedes"])]), None);
+        assert_eq!(
+            supersedes_target(&[tag(&["p", "x", "", "supersedes"])]),
+            None
+        );
+        assert_eq!(supersedes_target(&[tag(&["e", "x", "", "appeal"])]), None);
     }
 }

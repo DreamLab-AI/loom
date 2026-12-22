@@ -195,7 +195,97 @@ impl CallerTokens {
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|e| e.name.as_str())
     }
+
+    /// The scope the file gives `name`, if it lists that caller.
+    #[must_use]
+    pub fn scope_of(&self, name: &str) -> Option<Scope> {
+        self.entries
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.scope)
+    }
 }
+
+/// The callers that may record an unsigned `expired` outcome while signed
+/// attestations are on (`LOOM_ATTEST_EXPIRY_CALLERS`): names from the caller
+/// token file, never tokens.
+#[cfg(feature = "attest")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpiryCallers {
+    names: Vec<String>,
+}
+
+#[cfg(feature = "attest")]
+impl ExpiryCallers {
+    /// Parse a comma-separated list of caller names.
+    ///
+    /// # Errors
+    /// [`ExpiryCallersError::Empty`] when the list names nobody.
+    pub fn parse(list: &str) -> Result<Self, ExpiryCallersError> {
+        let mut names: Vec<String> = Vec::new();
+        for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
+        if names.is_empty() {
+            return Err(ExpiryCallersError::Empty);
+        }
+        Ok(Self { names })
+    }
+
+    /// Whether the authenticated caller `name` may record an expiry.
+    #[must_use]
+    pub fn allows(&self, name: &str) -> bool {
+        self.names.iter().any(|n| n == name)
+    }
+
+    /// The listed names, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.names.iter().map(String::as_str)
+    }
+
+    /// Check every name against the token file: each must be a caller it
+    /// lists with the `attest` scope, or the setting could never be honoured.
+    fn check_against(&self, tokens: &CallerTokens) -> Result<(), ExpiryCallersError> {
+        for name in &self.names {
+            match tokens.scope_of(name) {
+                Some(scope) if scope.allows(Scope::Attest) => {}
+                Some(_) => return Err(ExpiryCallersError::NotAttest(name.clone())),
+                None => return Err(ExpiryCallersError::Unknown(name.clone())),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Why `LOOM_ATTEST_EXPIRY_CALLERS` was refused.
+#[cfg(feature = "attest")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExpiryCallersError {
+    /// The list names nobody.
+    Empty,
+    /// The token file lists no caller of this name.
+    Unknown(String),
+    /// The token file gives this caller the `read` scope only.
+    NotAttest(String),
+}
+
+#[cfg(feature = "attest")]
+impl fmt::Display for ExpiryCallersError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("it names no caller"),
+            Self::Unknown(name) => write!(f, "the token file lists no caller named {name:?}"),
+            Self::NotAttest(name) => {
+                write!(f, "caller {name:?} has the `read` scope, not `attest`")
+            }
+        }
+    }
+}
+
+#[cfg(feature = "attest")]
+impl std::error::Error for ExpiryCallersError {}
 
 #[cfg(unix)]
 #[expect(
@@ -320,6 +410,15 @@ pub struct Security {
     /// The decision signers, when `LOOM_ATTEST_SIGNERS` is set.
     #[cfg(feature = "attest")]
     pub attest_signers: Option<crate::routes::decision_event::SignerRoster>,
+    /// The callers that may record an unsigned expiry, when
+    /// `LOOM_ATTEST_EXPIRY_CALLERS` is set. Honoured only while caller tokens
+    /// and the signer roster are both on.
+    #[cfg(feature = "attest")]
+    pub expiry_callers: Option<ExpiryCallers>,
+    /// The keys that may have signed the case request an unsigned expiry
+    /// relies on, when `LOOM_ATTEST_REQUESTERS` is set.
+    #[cfg(feature = "attest")]
+    pub attest_requesters: Option<crate::routes::decision_event::SignerRoster>,
 }
 
 impl Security {
@@ -340,9 +439,32 @@ impl Security {
             // Off: CORS stays permissive, and the list has nothing to restrict.
             _ => Vec::new(),
         };
+        #[cfg(feature = "attest")]
+        let expiry_callers = match config.attest_expiry_callers.as_deref() {
+            None => None,
+            Some(list) => {
+                let parsed =
+                    ExpiryCallers::parse(list).map_err(SecurityConfigError::ExpiryCallers)?;
+                if let Some(tokens) = &callers {
+                    parsed
+                        .check_against(tokens)
+                        .map_err(SecurityConfigError::ExpiryCallers)?;
+                }
+                Some(parsed)
+            }
+        };
         Ok(Self {
             callers,
             cors_origins,
+            #[cfg(feature = "attest")]
+            expiry_callers,
+            #[cfg(feature = "attest")]
+            attest_requesters: config
+                .attest_requesters
+                .as_deref()
+                .map(crate::routes::decision_event::SignerRoster::parse)
+                .transpose()
+                .map_err(SecurityConfigError::AttestRequesters)?,
             #[cfg(feature = "attest")]
             attest_signers: config
                 .attest_signers
@@ -379,6 +501,13 @@ pub enum SecurityConfigError {
     /// `LOOM_ATTEST_SIGNERS` holds something that is not a public key.
     #[cfg(feature = "attest")]
     AttestSigners(crate::routes::decision_event::RosterError),
+    /// `LOOM_ATTEST_EXPIRY_CALLERS` names nobody, or a caller the token file
+    /// does not list with the `attest` scope.
+    #[cfg(feature = "attest")]
+    ExpiryCallers(ExpiryCallersError),
+    /// `LOOM_ATTEST_REQUESTERS` holds something that is not a public key.
+    #[cfg(feature = "attest")]
+    AttestRequesters(crate::routes::decision_event::RosterError),
 }
 
 impl fmt::Display for SecurityConfigError {
@@ -392,6 +521,10 @@ impl fmt::Display for SecurityConfigError {
             ),
             #[cfg(feature = "attest")]
             Self::AttestSigners(e) => write!(f, "LOOM_ATTEST_SIGNERS refused: {e}"),
+            #[cfg(feature = "attest")]
+            Self::ExpiryCallers(e) => write!(f, "LOOM_ATTEST_EXPIRY_CALLERS refused: {e}"),
+            #[cfg(feature = "attest")]
+            Self::AttestRequesters(e) => write!(f, "LOOM_ATTEST_REQUESTERS refused: {e}"),
         }
     }
 }
@@ -403,6 +536,10 @@ impl std::error::Error for SecurityConfigError {
             Self::CorsOrigin(_) => None,
             #[cfg(feature = "attest")]
             Self::AttestSigners(e) => Some(e),
+            #[cfg(feature = "attest")]
+            Self::ExpiryCallers(e) => Some(e),
+            #[cfg(feature = "attest")]
+            Self::AttestRequesters(e) => Some(e),
         }
     }
 }
@@ -552,6 +689,58 @@ mod tests {
             Err(TokensFileError::Unreadable { .. })
         ));
         assert!(CallerTokens::load(dir.path()).is_err());
+    }
+
+    #[cfg(feature = "attest")]
+    #[test]
+    fn expiry_callers_must_be_attest_callers_the_token_file_lists() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tokens");
+        std::fs::write(
+            &path,
+            format!(
+                "gateway attest {}\ndashboard read {}\n",
+                hash_of("g"),
+                hash_of("d")
+            ),
+        )
+        .expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+        let config = |list: &str| Config {
+            auth_tokens_file: Some(path.display().to_string()),
+            attest_expiry_callers: Some(list.to_owned()),
+            ..Config::default()
+        };
+        let loaded = Security::load(&config(" gateway ,gateway")).expect("gateway may");
+        let names: Vec<&str> = loaded
+            .expiry_callers
+            .as_ref()
+            .expect("set")
+            .names()
+            .collect();
+        assert_eq!(names, ["gateway"]);
+        for (list, want) in [
+            (
+                "dashboard",
+                ExpiryCallersError::NotAttest("dashboard".into()),
+            ),
+            ("nobody", ExpiryCallersError::Unknown("nobody".into())),
+            (" , ", ExpiryCallersError::Empty),
+        ] {
+            match Security::load(&config(list)) {
+                Err(SecurityConfigError::ExpiryCallers(got)) => assert_eq!(got, want, "{list:?}"),
+                other => panic!("{list:?}: {other:?}"),
+            }
+        }
+        // Unset: nobody may, and nothing is loaded.
+        let unset = Security::load(&Config {
+            auth_tokens_file: Some(path.display().to_string()),
+            ..Config::default()
+        })
+        .expect("loads");
+        assert!(unset.expiry_callers.is_none());
     }
 
     #[test]

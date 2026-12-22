@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -326,6 +327,102 @@ fn a_corrupt_bundle_is_refused_and_the_previous_generation_still_serves() {
     assert_eq!(rig.serving_id(), rig.id(0));
     assert_eq!(rig.log_lines().len(), 1);
     assert!(!rig.data.join(IN_FLIGHT_MARKER).exists());
+}
+
+/// Replace one artefact of `bundle` and re-hash it in the marker, so only its
+/// content differs.
+fn replace_artifact(bundle: &Path, name: &str, bytes: &[u8]) {
+    fs::write(bundle.join(name), bytes).unwrap();
+    let mut m: Value =
+        serde_json::from_slice(&fs::read(bundle.join(".generation.json")).unwrap()).unwrap();
+    for a in m["artifacts"].as_array_mut().unwrap() {
+        if a["name"] == name {
+            a["sha256"] = json!(sha256_hex(bytes));
+            a["bytes"] = json!(bytes.len());
+        }
+    }
+    fs::write(
+        bundle.join(".generation.json"),
+        serde_json::to_vec(&m).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn one_invalid_iri_does_not_stall_promotion_and_the_log_names_it() {
+    // The shape that has stalled the nightly since 28 November: ontomark
+    // 0.16.0 writes a pasted source URL with an unencoded `[` into
+    // ontology.ttl, and a strict load refused the whole bundle over it.
+    let rig = Rig::new(2);
+    promote(&rig.opts(rig.bundle(0))).unwrap();
+    let bad = "https://papers.example.org/list?author[0]=17";
+    let candidate = rig.bundle(1);
+    let ttl = format!(
+        "{}<https://narrativegoldmine.com/ontology#KnowledgeGraph> \
+         <http://purl.org/dc/terms/source> <{bad}> .\n",
+        fs::read_to_string(candidate.join("ontology.ttl")).unwrap()
+    );
+    replace_artifact(&candidate, "ontology.ttl", ttl.as_bytes());
+
+    let PromoteOutcome::Promoted(record) = promote(&rig.opts(candidate)).unwrap() else {
+        panic!("expected a promotion");
+    };
+    assert_eq!(rig.serving_id(), rig.id(1));
+    assert_eq!(record.rejected_count, 1, "{record:?}");
+    assert_eq!(record.rejected_statements.len(), 1, "{record:?}");
+    assert!(
+        record.rejected_statements[0].object.contains(bad),
+        "{record:?}"
+    );
+    let logged = &rig.log_lines()[1];
+    assert!(
+        logged["rejected_statements"][0]["object"]
+            .as_str()
+            .is_some_and(|r| r.contains(bad)),
+        "the promotion log names the statement left out: {logged}"
+    );
+    // A clean promotion keeps the log line as it was: no empty field.
+    assert!(rig.log_lines()[0].get("rejected_statements").is_none());
+    assert!(rig.log_lines()[0].get("rejected_count").is_none());
+}
+
+#[test]
+fn a_promotion_records_the_count_and_every_statement_it_left_out() {
+    // More than the eight /health keeps as samples: all of them are in the
+    // record, with the digest of the graph that is actually served.
+    let rig = Rig::new(2);
+    promote(&rig.opts(rig.bundle(0))).unwrap();
+    let candidate = rig.bundle(1);
+    let mut bad = String::new();
+    for n in 0..12 {
+        bad.push_str("<http://example.org/a> <http://purl.org/dc/terms/source> ");
+        writeln!(bad, "<https://papers.example.org/list?author[{n}]=1> .").unwrap();
+    }
+    let ttl = format!("{ASSERTED_TTL}{bad}");
+    replace_artifact(&candidate, "ontology.ttl", ttl.as_bytes());
+
+    let PromoteOutcome::Promoted(record) = promote(&rig.opts(candidate)).unwrap() else {
+        panic!("expected a promotion");
+    };
+    assert_eq!(record.rejected_count, 12, "{record:?}");
+    assert_eq!(record.rejected_statements.len(), 12, "{record:?}");
+    for (n, r) in record.rejected_statements.iter().enumerate() {
+        assert_eq!(r.file, "ontology.ttl");
+        assert_eq!(r.subject, "<http://example.org/a>");
+        assert_eq!(r.predicate, "<http://purl.org/dc/terms/source>");
+        assert!(r.object.contains(&format!("author[{n}]")), "{r:?}");
+        assert!(r.reason.contains("invalid IRI"), "{r:?}");
+    }
+    let served = record
+        .served_graph_digest
+        .as_deref()
+        .expect("the record carries the served graph's digest");
+    assert!(served.starts_with("sha256:"), "{served}");
+    assert_ne!(served, record.content_digest);
+    let logged = &rig.log_lines()[1];
+    assert_eq!(logged["rejected_count"], 12, "{logged}");
+    assert_eq!(logged["rejected_statements"].as_array().unwrap().len(), 12);
+    assert_eq!(logged["served_graph_digest"], served);
 }
 
 #[test]

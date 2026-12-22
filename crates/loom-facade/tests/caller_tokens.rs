@@ -576,6 +576,22 @@ fn a_bind_address_that_is_not_an_address_stops_the_process() {
 
 #[cfg(feature = "attest")]
 #[test]
+fn a_requester_set_that_is_not_keys_stops_the_process() {
+    for list in ["not-a-key", "npub1anythingbech32isnotdecodedhere", ",,"] {
+        let (code, stderr) = run_facade(&[("LOOM_ATTEST_REQUESTERS", list)]);
+        assert!(
+            matches!(code, Some(c) if c != 0),
+            "{list}: must exit non-zero by itself, got {code:?}\n{stderr}"
+        );
+        assert!(
+            stderr.contains("LOOM_ATTEST_REQUESTERS"),
+            "{list}: {stderr}"
+        );
+    }
+}
+
+#[cfg(feature = "attest")]
+#[test]
 fn a_signer_roster_that_is_not_keys_stops_the_process() {
     for roster in ["not-a-key", "npub1anythingbech32isnotdecodedhere"] {
         let (code, stderr) = run_facade(&[("LOOM_ATTEST_SIGNERS", roster)]);

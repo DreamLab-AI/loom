@@ -93,6 +93,15 @@ fn report_security(state: &loom_facade::AppState) {
             }
         }
     }
+    // The two settings that keep the ledger route closed are both off, and the
+    // listener is not on loopback: say so where an operator will read it.
+    if let Some(reason) = state.attest_exposure().reason {
+        tracing::warn!(
+            "POST /loom/attest IS OPEN TO THE NETWORK: {reason}. Set LOOM_ATTEST_SIGNERS \
+             (the humans' public keys) and/or LOOM_AUTH_TOKENS_FILE (caller tokens), or bind \
+             LOOM_FACADE_BIND to 127.0.0.1"
+        );
+    }
     #[cfg(feature = "attest")]
     if let loom_facade::routes::decision_event::AttestPolicy::Signed(roster) = &state.attest_policy
     {
@@ -100,6 +109,39 @@ fn report_security(state: &loom_facade::AppState) {
             signers = roster.len(),
             "POST /loom/attest REQUIRES a signed kind-31403 decision by a listed key"
         );
+        match (&state.expiry_callers, &state.callers) {
+            (None, _) => tracing::info!(
+                "an unsigned `expired` outcome is refused (LOOM_ATTEST_EXPIRY_CALLERS unset)"
+            ),
+            (Some(allowed), CallerPolicy::Required(_)) => {
+                tracing::info!(
+                    callers = ?allowed.names().collect::<Vec<_>>(),
+                    "an unsigned `expired` outcome is recorded only for these callers, with a \
+                     syntactically valid signed case request, after its stale_after"
+                );
+                match &state.attest_requesters {
+                    Some(requesters) => tracing::info!(
+                        requesters = requesters.len(),
+                        "an unsigned `expired` outcome also needs its case request signed by \
+                         one of the LOOM_ATTEST_REQUESTERS keys"
+                    ),
+                    None if state.config.attest_requesters.is_some() => tracing::warn!(
+                        "LOOM_ATTEST_REQUESTERS is set but was not loaded: every unsigned \
+                         `expired` outcome is refused"
+                    ),
+                    None => tracing::warn!(
+                        "LOOM_ATTEST_REQUESTERS unset: an unsigned `expired` outcome is the \
+                         named caller's word. The Loom cannot tell who signed the case request \
+                         or that the relay holds it, so the row attests only that a named \
+                         caller presented a validly signed request whose deadline has passed"
+                    ),
+                }
+            }
+            (Some(_), CallerPolicy::Open | CallerPolicy::Unloaded) => tracing::warn!(
+                "LOOM_ATTEST_EXPIRY_CALLERS is set but caller tokens are off: every unsigned \
+                 `expired` outcome is refused"
+            ),
+        }
     } else {
         tracing::info!(
             "signed attestations off (LOOM_ATTEST_SIGNERS unset): POST /loom/attest \

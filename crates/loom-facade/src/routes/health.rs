@@ -47,7 +47,16 @@ pub struct HealthResponse {
     /// `null` when there is no backend configured (Python parity).
     pub backend_reachable: Option<bool>,
     pub index_classes: usize,
-    /// `GraphStatus` — `{available, triples, loaded_files, error}`.
+    /// `GraphStatus` — `{available, triples, loaded_files, error, version_iri,
+    /// rejected_statements, rejected, partial, served_graph_digest}`.
+    ///
+    /// `served_graph_digest` is the digest of the graph the store SERVES, over
+    /// the statements actually loaded (see `GraphStatus::served_graph_digest`
+    /// for its definition). It is not the bundle's `content_digest` (a digest
+    /// of the artefact files) nor its `ontology_digest` (the producer's digest
+    /// of the graph it emitted), and it never equals either; when
+    /// `rejected_statements` is above zero the bundle digests describe more
+    /// than is served, and `partial` is `true`.
     pub graph: Value,
     /// `{ready, generation, qualification}` for the HNSW artifact. The
     /// qualification block is the ADR-137 closeout surface: effective
@@ -65,6 +74,12 @@ pub struct HealthResponse {
     /// this node's judgement of that promise against its clock (ADR-141). A
     /// generation with no promise reports `stale: false, stale_after: null` —
     /// it cannot have broken a promise it never made.
+    ///
+    /// A third key, `partial`, is `true` when the graph store left any
+    /// statement of the bundle's Turtle out for an invalid term
+    /// (`graph.rejected_statements > 0`): the `content_digest` and
+    /// `ontology_digest` here still name the WHOLE bundle, and the graph
+    /// served is a subset, whose own digest is `graph.served_graph_digest`.
     pub generation: Value,
     /// The activated bundle: its immutable identity, its lifecycle phase, and
     /// how the disk currently compares to it.
@@ -76,6 +91,23 @@ pub struct HealthResponse {
     pub injection_policy: InjectionPolicyBlock,
     pub serving: ServingBlock,
     pub confidence: ConfidenceStats,
+    /// The ontology producer this build pins and whether ontomark's
+    /// private-name conformance test is active for it
+    /// ([`crate::producer::ProducerStatus`]). `null` from a node built before
+    /// the field existed.
+    #[serde(default)]
+    pub producer: Option<crate::producer::ProducerStatus>,
+    /// Whether `POST /loom/attest` is open to the network: `true` when signers
+    /// and caller tokens are both off while the listener is not on loopback,
+    /// `false` otherwise. A plain boolean on purpose: this route needs no
+    /// token, so it names no setting, no bind address and no consequence (the
+    /// detailed sentence is in the start-up log). `false` also reads for a
+    /// reverse proxy forwarding to a loopback bind, where the route is in fact
+    /// reachable. `null` from a node built before the field existed. Before
+    /// 2026-12-21 this was an object `{"open_to_network", "reason"}`. See
+    /// `docs/auth-and-signed-attest.md`.
+    #[serde(default)]
+    pub attest_exposure: Option<bool>,
 }
 
 fn default_status() -> String {
@@ -152,12 +184,16 @@ pub(super) async fn health(State(st): State<AppState>) -> Response {
     });
 
     let identity = st.generation.reported_identity();
+    let graph = st.graph.status();
     let mut generation = super::to_value(&identity.generation);
     if let Some(obj) = generation.as_object_mut() {
         obj.insert(
             "stale".to_owned(),
             json!(crate::bundle::generation_is_stale(&identity.generation)),
         );
+        // The bundle's digests name the whole bundle; when the graph store left
+        // statements out, the generation is served in part, and says so.
+        obj.insert("partial".to_owned(), json!(graph.partial));
     }
     let serving_bundle = ServingBundleBlock {
         disk_generation: super::to_value(&st.generation.disk_generation()),
@@ -179,7 +215,7 @@ pub(super) async fn health(State(st): State<AppState>) -> Response {
         backend,
         backend_reachable,
         index_classes: st.retriever.class_count(),
-        graph: super::to_value(&st.graph.status()),
+        graph: super::to_value(&graph),
         semantic,
         generation,
         serving_bundle,
@@ -199,6 +235,8 @@ pub(super) async fn health(State(st): State<AppState>) -> Response {
             semantic_min_inject: st.config.semantic_min_inject,
         },
         confidence: st.confidence.snapshot(),
+        producer: Some(crate::producer::ProducerStatus::current()),
+        attest_exposure: Some(st.attest_exposure().open_to_network),
     })
     .into_response()
 }

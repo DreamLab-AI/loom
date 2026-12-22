@@ -395,6 +395,19 @@ impl BundlePromoter {
                         name: art.name.clone(),
                         detail: format!("could not create directory: {e}"),
                     })?;
+                // `mode` above is masked by the process umask (0700 under
+                // umask 077), so every directory between the target and the
+                // artefact is set explicitly.
+                let mut dir = parent;
+                while dir != self.target && dir.starts_with(&self.target) {
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(SERVED_DIR_MODE))
+                        .map_err(|e| BundleError::ArtefactUnreadable {
+                            name: art.name.clone(),
+                            detail: format!("could not set directory mode: {e}"),
+                        })?;
+                    let Some(up) = dir.parent() else { break };
+                    dir = up;
+                }
             }
             std::fs::copy(&from, &incoming).map_err(|e| BundleError::ArtefactUnreadable {
                 name: art.name.clone(),
