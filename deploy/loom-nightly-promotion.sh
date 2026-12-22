@@ -28,11 +28,17 @@
 # the release must be listed, tag, asset and sha256, in deploy/ontomark-allowed.txt:
 # whoever writes the corpus chooses among the releases the Loom allows, and cannot
 # name a tool of their own. When visionGraph moves to a release that is not listed,
-# the nightly fails, visibly, until a reviewed change to the Loom adds it.
+# the nightly refuses it until a reviewed change to the Loom adds it.
 #
 # A failed build is made visible: the tool's stderr tail goes to the log (journal)
-# and to $LOOM_STATE_DIR/last-failure, which a successful run removes. The build's own
-# stdout (megabytes of --stats JSON) goes to a file in the scratch directory, not the journal.
+# and to $LOOM_STATE_DIR/last-failure. The build's own stdout (megabytes of --stats
+# JSON) goes to a file in the scratch directory, not the journal. A refusal (of the
+# release, the pin, the download or the build profile) writes last-failure too, and
+# $LOOM_STATE_DIR/bundles/nightly-status.json: a count and a code, which the service
+# reads through its read-only mount of that directory and reports
+# (crates/loom-facade/src/nightly.rs). A run that finds the newest revision
+# installed, or installs it, removes last-failure; one that refuses nothing removes
+# the status.
 #
 # Configuration (environment; defaults suit the HP checkout layout):
 #   LOOM_HOME         ~/githubs/loom          checkout holding target/release binaries and deploy/
@@ -65,6 +71,20 @@ record_failure() {
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "${WANT:-?}" "${ONTOMARK_RELEASE_TAG:-?}" \
         "${PIN_ORIGIN:-?}" "$3" >"$STATE_DIR/last-failure.tmp" \
         && mv "$STATE_DIR/last-failure.tmp" "$STATE_DIR/last-failure"
+}
+
+# refuse STEP CODE TEXT: the corpus revision will not be built, and the installed
+# generation stays. TEXT goes to the log and last-failure, on this host. The status the
+# service reads holds only how many runs in a row refused and CODE (one of those in
+# crates/loom-facade/src/nightly.rs): never TEXT, which can quote the corpus.
+STATUS="$STATE_DIR/bundles/nightly-status.json"
+refuse() {
+    local before
+    record_failure "$1" 1 "$3" || log "could not write $STATE_DIR/last-failure"
+    before="$(sed -n -E 's/^\{"refusals":([0-9]{1,6}),"code":"[a-z_]+"\}$/\1/p' "$STATUS" 2>/dev/null || true)"
+    { printf '{"refusals":%d,"code":"%s"}\n' "$((10#${before:-0} + 1))" "$2" >"$STATUS.tmp" \
+        && mv "$STATUS.tmp" "$STATUS"; } || log "could not write $STATUS"
+    die "$3"
 }
 
 # run_step NAME STDERR_FILE CMD...: run a build step with its stderr captured, then
@@ -124,6 +144,7 @@ WANT="visionGraph@$SHA"
 # 2. Is it already installed (and does the installed bundle still verify)?
 if INSTALLED="$("$BIN/reload_published_generation" verify --data-dir "$DATA_DIR" 2>/dev/null)" \
     && [[ "$INSTALLED" == *"\"generation\":\"$WANT\""* ]]; then
+    rm -f "$STATE_DIR/last-failure" "$STATUS"
     echo "current $WANT"
     exit 0
 fi
@@ -144,15 +165,15 @@ if [[ "$PIN_MODE" == corpus ]]; then
                     case "$key" in
                         ONTOMARK_RELEASE_REPO)
                             [[ -z "$value" || "$value" == "$ONTOMARK_RELEASE_REPO" ]] \
-                                || die "$SHA:$PIN_WORKFLOW names release repository $value, not $ONTOMARK_RELEASE_REPO; refusing"
+                                || refuse "ontomark pin" pin_unusable "$SHA:$PIN_WORKFLOW names release repository $value, not $ONTOMARK_RELEASE_REPO; refusing"
                             ;;
                         ONTOMARK_RELEASE_TAG)
-                            [[ "$value" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] || die "$SHA:$PIN_WORKFLOW ontomark tag '$value' is not a release tag"
+                            [[ "$value" =~ ^v[0-9][0-9A-Za-z.+-]*$ ]] || refuse "ontomark pin" pin_unusable "$SHA:$PIN_WORKFLOW ontomark tag '$value' is not a release tag"
                             ONTOMARK_RELEASE_TAG="$value"
                             ;;
                         ONTOMARK_ASSET)
                             [[ -z "$value" ]] || {
-                                [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die "$SHA:$PIN_WORKFLOW ontomark asset '$value' is not a plain file name"
+                                [[ "$value" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || refuse "ontomark pin" pin_unusable "$SHA:$PIN_WORKFLOW ontomark asset '$value' is not a plain file name"
                                 ONTOMARK_ASSET="$value"
                             }
                             ;;
@@ -161,7 +182,7 @@ if [[ "$PIN_MODE" == corpus ]]; then
                 done <<<"$PIN_TEXT"
                 PIN_ORIGIN="$SHA:$PIN_WORKFLOW"
                 ;;
-            4) die "$SHA:$PIN_WORKFLOW names an ontomark tag but no valid sha256 (64 lowercase hex); refusing to run an unverified tool" ;;
+            4) refuse "ontomark pin" pin_unusable "$SHA:$PIN_WORKFLOW names an ontomark tag but no valid sha256 (64 lowercase hex); refusing to run an unverified tool" ;;
             *) log "$SHA:$PIN_WORKFLOW names no ontomark tag; using the local pin" ;;
         esac
     else
@@ -170,9 +191,7 @@ if [[ "$PIN_MODE" == corpus ]]; then
 fi
 log "ontomark pin $ONTOMARK_RELEASE_TAG from $PIN_ORIGIN"
 if ! ontomark_pin_allowed "$ONTOMARK_RELEASE_TAG" "$ONTOMARK_ASSET" "$ONTOMARK_SHA256" "$ALLOWED"; then
-    REFUSAL="ontomark $ONTOMARK_RELEASE_TAG $ONTOMARK_ASSET $ONTOMARK_SHA256 (from $PIN_ORIGIN) is not in deploy/ontomark-allowed.txt; refusing to download or run it"
-    record_failure "ontomark pin" 1 "$REFUSAL"
-    die "$REFUSAL"
+    refuse "ontomark pin" release_not_allowed "ontomark $ONTOMARK_RELEASE_TAG $ONTOMARK_ASSET $ONTOMARK_SHA256 (from $PIN_ORIGIN) is not in deploy/ontomark-allowed.txt; refusing to download or run it. The installed generation stays. To allow the release, add its line there in a reviewed change to the Loom"
 fi
 
 # 3. The pinned ontomark, checksum-verified, cached by tag.
@@ -193,7 +212,7 @@ if ! verify_ontomark; then
             "https://github.com/$ONTOMARK_RELEASE_REPO/releases/download/$ONTOMARK_RELEASE_TAG/$ONTOMARK_ASSET"
     fi
     printf '%s  %s\n' "$ONTOMARK_SHA256" "$DL/$ONTOMARK_ASSET" | sha256sum --check --status --strict \
-        || { rm -rf "$DL"; die "ontomark download does not match the pinned sha256"; }
+        || { rm -rf "$DL"; refuse "ontomark download" download_mismatch "ontomark download does not match the pinned sha256"; }
     install -m755 "$DL/$ONTOMARK_ASSET" "$ONTOMARK"
     rm -rf "$DL"
     verify_ontomark || die "installed ontomark does not match the pinned sha256"
@@ -245,8 +264,11 @@ log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
 PROFILE_ARGS=()
 PROFILE_PATH=ontology/profile/profile.yaml
 for part in ontology ontology/profile "$PROFILE_PATH"; do
-    [[ ! -L "$WORK/src/$part" ]] || die "$SHA has a symbolic link at $part; refusing to build with a profile from elsewhere"
+    [[ ! -L "$WORK/src/$part" ]] \
+        || refuse "build profile" profile_link "$SHA has a symbolic link at $part; refusing to build with a profile from elsewhere"
 done
+# Nothing about this revision was refused; what follows can still fail, visibly.
+rm -f "$STATUS"
 if [[ -f "$WORK/src/$PROFILE_PATH" ]]; then
     PROFILE_ARGS=(--profile "$WORK/src/$PROFILE_PATH")
     log "profile sha256 $(sha256sum "$WORK/src/$PROFILE_PATH" | cut -d' ' -f1) ($PROFILE_PATH of $SHA)"

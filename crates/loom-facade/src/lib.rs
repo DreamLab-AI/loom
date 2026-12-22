@@ -19,6 +19,7 @@ pub mod fusion;
 pub mod jev;
 pub mod mcp_host;
 pub mod mirror;
+pub mod nightly;
 pub mod producer;
 pub mod promote;
 pub mod reload;

@@ -223,6 +223,9 @@ async fn generation(State(st): State<AppState>) -> Response {
         // `null` for the generation in the data directory; the descriptor when
         // the node started on a retained previous generation (never `served`).
         "fallback": st.generation.fallback().map_or(Value::Null, to_value),
+        // Whether the nightly refused the corpus's newest revision, how many runs
+        // in a row and why. `/health` has only the boolean.
+        "nightly": to_value(&crate::nightly::NightlyStatus::read(&st.config)),
     }))
     .into_response()
 }
