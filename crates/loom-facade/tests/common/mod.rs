@@ -197,6 +197,7 @@ pub struct TestEnvBuilder {
     attest_signers: Option<String>,
     attest_requesters: Option<String>,
     facade_bind: Option<String>,
+    retained_bundles_dir: Option<String>,
     graph_limits: Option<QueryLimits>,
 }
 
@@ -226,6 +227,7 @@ impl TestEnvBuilder {
             attest_signers: None,
             attest_requesters: None,
             facade_bind: None,
+            retained_bundles_dir: None,
             graph_limits: None,
         }
     }
@@ -260,6 +262,13 @@ impl TestEnvBuilder {
     /// this is only what `/health` reports on).
     pub fn with_facade_bind(mut self, bind: &str) -> Self {
         self.facade_bind = Some(bind.to_owned());
+        self
+    }
+
+    /// Set `LOOM_RETAINED_BUNDLES_DIR`: where the nightly keeps its bundles and
+    /// writes what it refused.
+    pub fn with_retained_bundles_dir(mut self, dir: &std::path::Path) -> Self {
+        self.retained_bundles_dir = Some(dir.to_string_lossy().into_owned());
         self
     }
 
@@ -435,6 +444,7 @@ impl TestEnvBuilder {
                 .facade_bind
                 .clone()
                 .unwrap_or_else(|| Config::default().facade_bind),
+            retained_bundles_dir: self.retained_bundles_dir.clone(),
             ..Config::default()
         };
 

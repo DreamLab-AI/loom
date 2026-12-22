@@ -10,6 +10,10 @@
 //! 3. A decision signed after its proposal expired is recorded and never in
 //!    force.
 //! 4. One spelling of a case id, bounded request fields, a bounded `verify`.
+//! 5. An expiry counts only for the request it was recorded for.
+//! 6. A later delivery of the same decision that brings its request can raise
+//!    what the Loom says of it, and never lower it.
+//! 7. `ledger` needs a list of requesters.
 #![cfg(feature = "attest")]
 
 mod common;
@@ -43,6 +47,7 @@ const VECTORS: [(&str, &str); 2] = [
 const CASE: &str = "4f1c2d3e5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f";
 const IRI: &str = "urn:ngm:class:test-page";
 const TOKEN: &str = "recorder-attest-token-for-tests";
+const OTHER_TOKEN: &str = "other-tool-attest-token-for-tests";
 
 fn vectors_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/governance-contract")
@@ -149,27 +154,48 @@ fn body(case: &str, outcome: &str, event: &Value, request: Option<&Value>) -> Va
 struct Rig {
     env: TestEnv,
     ledger: PathBuf,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+}
+
+/// The keys that sign the requests in this file and in the shared vectors.
+fn requesters() -> String {
+    format!("{},{}", pubkey(&agent()), pubkey(&human()))
 }
 
 impl Rig {
-    /// Signers on for `keys`, caller tokens on, `recorder` may record expiries.
+    /// Signers on for `keys`, caller tokens on, `recorder` may record expiries,
+    /// and the keys that sign requests here are listed as requesters.
     fn new(keys: &str) -> Self {
-        Self::with(keys, None)
+        Self::with(keys, Some(&requesters()))
     }
 
     fn with(keys: &str, requesters: Option<&str>) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
+        Self::over(dir, keys, requesters, "recorder")
+    }
+
+    /// The same node started again over its ledger, with other settings.
+    fn restarted(self, requesters: Option<&str>, expiry_caller: &str) -> Self {
+        Self::over(self.dir, &pubkey(&human()), requesters, expiry_caller)
+    }
+
+    fn over(
+        dir: tempfile::TempDir,
+        keys: &str,
+        requesters: Option<&str>,
+        expiry_caller: &str,
+    ) -> Self {
         let ledger = dir.path().join("ledger.jsonl");
         let security = Security {
             callers: Some(
                 CallerTokens::parse(&format!(
-                    "recorder attest {}\n",
-                    hex::encode(Sha256::digest(TOKEN.as_bytes()))
+                    "recorder attest {}\nother-tool attest {}\n",
+                    hex::encode(Sha256::digest(TOKEN.as_bytes())),
+                    hex::encode(Sha256::digest(OTHER_TOKEN.as_bytes()))
                 ))
                 .expect("token file"),
             ),
-            expiry_callers: Some(ExpiryCallers::parse("recorder").expect("names")),
+            expiry_callers: Some(ExpiryCallers::parse(expiry_caller).expect("names")),
             attest_signers: Some(SignerRoster::parse(keys).expect("roster")),
             attest_requesters: requesters.map(|r| SignerRoster::parse(r).expect("requesters")),
             ..Security::default()
@@ -178,11 +204,7 @@ impl Rig {
             .with_ledger_path(&ledger)
             .with_security(security)
             .build();
-        Self {
-            env,
-            ledger,
-            _dir: dir,
-        }
+        Self { env, ledger, dir }
     }
 
     fn human() -> Self {
@@ -190,7 +212,11 @@ impl Rig {
     }
 
     async fn post(&self, body: Value) -> (StatusCode, Value) {
-        let bearer = format!("Bearer {TOKEN}");
+        self.post_as(TOKEN, body).await
+    }
+
+    async fn post_as(&self, token: &str, body: Value) -> (StatusCode, Value) {
+        let bearer = format!("Bearer {token}");
         let (status, _, reply) = send(
             self.env.router(),
             "POST",
@@ -836,32 +862,6 @@ async fn a_late_decision_is_recorded_and_the_expiry_stands() {
     }
 }
 
-#[tokio::test]
-async fn an_expiry_on_another_request_of_the_case_is_never_ignored() {
-    // The decision cites a request the Loom never saw; the only deadline it
-    // holds for the case has passed. Not in force until the relay says so.
-    let expired = proposal(CASE, "content", IRI, Some(&json!(now() - 600)));
-    let rig = Rig::human();
-    rig.created(expiry(CASE, &expired)).await;
-    let event = decide(CASE, &"ab".repeat(32), &promote(IRI), now() - 60);
-    rig.created(body(CASE, "promote", &event, None)).await;
-    let verify = rig.verify().await;
-    assert_eq!(row_of(&verify, &event)["in_force"], false, "{verify}");
-    assert_relay(case_of(&verify, CASE), "another request");
-
-    // A re-posted request with a later deadline, presented with the decision,
-    // is the one that counts; the expiry on the older one is still named.
-    let reposted = proposal(CASE, "content", IRI, Some(&json!(now() + 6_000)));
-    let rig = Rig::human();
-    rig.created(expiry(CASE, &expired)).await;
-    let event = decide(CASE, id(&reposted), &promote(IRI), now() - 60);
-    rig.created(body(CASE, "promote", &event, Some(&reposted)))
-        .await;
-    let verify = rig.verify().await;
-    assert_eq!(row_of(&verify, &event)["in_force"], true, "{verify}");
-    assert_relay(case_of(&verify, CASE), "another request");
-}
-
 // --- 4. bounds and spellings ------------------------------------------------------
 
 #[tokio::test]
@@ -1077,4 +1077,650 @@ async fn one_case_with_many_refused_decisions_is_listed_in_part_and_counted_in_f
     assert_eq!(case["refused"].as_array().expect("refused").len(), 50);
     assert_eq!(case["refused_count"], 59, "{case}");
     assert_eq!(case["chain_length"], 1);
+}
+
+// --- 5. an expiry counts only for the request it was recorded for ------------------
+
+/// The case's entry for the expiry that relied on `request`.
+fn expiry_of<'a>(case: &'a Value, request: &Value) -> &'a Value {
+    case["expiries"]
+        .as_array()
+        .expect("the case lists its expiries")
+        .iter()
+        .find(|e| e["request"] == request["id"])
+        .unwrap_or_else(|| panic!("no expiry on that request: {case}"))
+}
+
+/// A request for the case that a caller made up: its own key, a past deadline.
+fn made_up(case: &str) -> Value {
+    sign(
+        &key(0x55),
+        31402,
+        now() - 7_200,
+        &[tag(&["d", case]), tag(&["level", "content"])],
+        &json!({ "iri": IRI, "stale_after": now() - 600 }).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_made_up_expiry_never_keeps_a_genuine_decision_out_of_force() {
+    // No requester list, so nothing stops the caller signing its own request.
+    let rig = Rig::with(&pubkey(&human()), None);
+    let invented = made_up(CASE);
+    rig.created(expiry(CASE, &invented)).await;
+    let genuine = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&genuine), &promote(IRI), now() - 60);
+    // The genuine decision arrives without the request it answers.
+    rig.created(body(CASE, "promote", &event, None)).await;
+    let detail = &rig.rows()[1].1;
+    assert!(detail.get("replaces_expiry").is_none(), "{detail}");
+    let verify = rig.verify().await;
+    let row = row_of(&verify, &event);
+    assert_eq!(row["in_force"], true, "{row}");
+    assert!(row.get("relay_would_refuse").is_none(), "{row}");
+    let case = case_of(&verify, CASE);
+    assert_eq!(case["outcome"], "promote", "{case}");
+    assert_relay(case, "recorded for another request");
+    let noted = expiry_of(case, &invented);
+    assert_eq!(noted["applies"], false, "{noted}");
+    assert!(noted["reason"]
+        .as_str()
+        .expect("why it is left out")
+        .contains("another request"));
+}
+
+#[tokio::test]
+async fn an_expiry_on_the_cited_request_still_applies_to_it() {
+    let expired = proposal(CASE, "content", IRI, Some(&json!(now() - 600)));
+    let rig = Rig::human();
+    rig.created(expiry(CASE, &expired)).await;
+    let event = decide(CASE, id(&expired), &promote(IRI), now() - 60);
+    rig.created(body(CASE, "promote", &event, None)).await;
+    let verify = rig.verify().await;
+    let row = row_of(&verify, &event);
+    assert_eq!(row["relay_would_refuse"], "proposal_expired", "{row}");
+    let noted = expiry_of(case_of(&verify, CASE), &expired);
+    assert_eq!(noted["applies"], true, "{noted}");
+    assert!(noted.get("reason").is_none(), "{noted}");
+}
+
+#[tokio::test]
+async fn a_listed_requesters_other_request_expired_leaves_the_case_to_the_relay() {
+    // Both requests are genuine: the older one expired and was posted again. The
+    // older deadline is not applied, but only the relay knows which it holds.
+    let expired = proposal(CASE, "content", IRI, Some(&json!(now() - 600)));
+    let reposted = proposal(CASE, "content", IRI, Some(&json!(now() + 6_000)));
+    let rig = Rig::human();
+    rig.created(expiry(CASE, &expired)).await;
+    let event = decide(CASE, id(&reposted), &promote(IRI), now() - 60);
+    rig.created(body(CASE, "promote", &event, Some(&reposted)))
+        .await;
+    let verify = rig.verify().await;
+    assert_eq!(row_of(&verify, &event)["in_force"], true, "{verify}");
+    assert_relay(case_of(&verify, CASE), "another request");
+}
+
+#[tokio::test]
+async fn an_expiry_by_a_caller_or_requester_no_longer_entitled_changes_nothing() {
+    let genuine = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&genuine), &promote(IRI), now() - 60);
+    let agent_only = pubkey(&agent());
+    let recorded = proposal(CASE, "content", IRI, Some(&json!(now() - 600)));
+
+    // Recorded while no list was set, over a request its caller signed itself.
+    let rig = Rig::with(&pubkey(&human()), None);
+    let invented = made_up(CASE);
+    rig.created(expiry(CASE, &invented)).await;
+    let rig = rig.restarted(Some(&agent_only), "recorder");
+    rig.created(body(CASE, "promote", &event, Some(&genuine)))
+        .await;
+    let verify = rig.verify().await;
+    let case = case_of(&verify, CASE);
+    assert_eq!(case["authority"], "ledger", "{case}");
+    let noted = expiry_of(case, &invented);
+    assert_eq!(noted["applies"], false, "{noted}");
+    assert!(noted["reason"]
+        .as_str()
+        .expect("why")
+        .contains("not entitled"));
+
+    // Recorded by a caller that has since been taken off the list.
+    let rig = Rig::human();
+    rig.created(expiry(CASE, &recorded)).await;
+    let rig = rig.restarted(Some(&agent_only), "other-tool");
+    rig.created(body(CASE, "promote", &event, Some(&genuine)))
+        .await;
+    let verify = rig.verify().await;
+    let case = case_of(&verify, CASE);
+    assert_eq!(case["authority"], "ledger", "{case}");
+    assert!(expiry_of(case, &recorded)["reason"]
+        .as_str()
+        .expect("why")
+        .contains("not entitled"));
+    // Nor does its row stand in for one an entitled caller records.
+    let late = decide(CASE, id(&recorded), &promote(IRI), now() - 50);
+    rig.created(body(CASE, "promote", &late, None)).await;
+    let verify = rig.verify().await;
+    assert!(row_of(&verify, &late).get("proposal").is_none(), "{verify}");
+}
+
+#[tokio::test]
+async fn an_expiry_that_names_no_request_changes_nothing() {
+    // Recorded while signers were off.
+    use loom_attest_proofgate::ChainedLedger;
+    use loom_domain::{AttestationLedger, GateVerdict, Iri};
+    let rig = Rig::human();
+    ChainedLedger::with_path(&rig.ledger)
+        .attest(&GateVerdict {
+            predicate: "governance-decision:expired".to_owned(),
+            passed: false,
+            detail: Some(json!({ "digest": CASE, "signer": "x", "at": "x" }).to_string()),
+            subject: Some(Iri::new(CASE)),
+        })
+        .await
+        .expect("an old expiry row");
+    let request = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+    rig.created(body(CASE, "promote", &event, Some(&request)))
+        .await;
+    assert!(rig.rows()[1].1.get("replaces_expiry").is_none());
+    let verify = rig.verify().await;
+    let case = case_of(&verify, CASE);
+    assert_eq!(case["authority"], "ledger", "{case}");
+    assert_eq!(case["expiries"][0]["applies"], false, "{case}");
+    assert!(case["expiries"][0]["reason"]
+        .as_str()
+        .expect("why")
+        .contains("names no request"));
+}
+
+#[tokio::test]
+async fn a_made_up_expiry_does_not_stand_in_for_the_genuine_one() {
+    let rig = Rig::with(&pubkey(&human()), None);
+    let invented = made_up(CASE);
+    rig.created(expiry(CASE, &invented)).await;
+    let genuine = proposal(CASE, "content", IRI, Some(&json!(now() - 600)));
+    rig.created(expiry(CASE, &genuine)).await;
+    // Each of them again is the row it already has.
+    for (n, request) in [&invented, &genuine].into_iter().enumerate() {
+        let (status, reply) = rig.post(expiry(CASE, request)).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["entry_id"], rig.rows()[n].0["entry_sha256"]);
+    }
+    assert_eq!(rig.rows().len(), 2);
+    let late = decide(CASE, id(&genuine), &promote(IRI), now() - 60);
+    rig.created(body(CASE, "promote", &late, None)).await;
+    let verify = rig.verify().await;
+    assert_eq!(
+        row_of(&verify, &late)["relay_would_refuse"],
+        "proposal_expired",
+        "{verify}"
+    );
+}
+
+#[tokio::test]
+async fn an_expiry_may_follow_a_decision_that_cites_nothing() {
+    // The relay never held that decision, so the case is still open.
+    let rig = Rig::human();
+    let event = sign(
+        &human(),
+        31403,
+        now() - 60,
+        &[tag(&["d", CASE])],
+        &promote(IRI).to_string(),
+    );
+    rig.created(body(CASE, "promote", &event, None)).await;
+    let past = proposal(CASE, "content", IRI, Some(&json!(now() - 600)));
+    rig.created(expiry(CASE, &past)).await;
+}
+
+// --- 6. a later delivery that brings the request ------------------------------------
+
+#[tokio::test]
+async fn a_later_delivery_with_the_cited_request_upgrades_the_decision() {
+    let request = proposal(CASE, "content", IRI, None);
+    let event = decide(
+        CASE,
+        id(&request),
+        &json!({"action": "approve"}),
+        now() - 60,
+    );
+    let rig = Rig::human();
+    let bare = body(CASE, "approve", &event, None);
+    let (_, first) = rig.post(bare.clone()).await;
+    assert_relay(case_of(&rig.verify().await, CASE), "never presented");
+    let before = rig.rows();
+
+    let full = body(CASE, "promote", &event, Some(&request));
+    let (status, reply) = rig.post_as(OTHER_TOKEN, full.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["entry_id"], first["entry_id"], "the decision's row");
+    assert_eq!(reply["upgrade"]["recorded"], true, "{reply}");
+    assert_eq!(reply["upgrade"]["entry_id"], reply["chain_head"], "{reply}");
+
+    // The decision's row is as it was; the upgrade is a row of its own that says
+    // which decision, by which caller, and when.
+    let rows = rig.rows();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], before[0], "history is not rewritten");
+    let (row, detail) = &rows[1];
+    assert_eq!(row["predicate"], "governance-decision-upgrade:promote");
+    assert_eq!(row["passed"], true);
+    assert_eq!(row["subject"], CASE);
+    assert_eq!(detail["upgrades_event"], event["id"]);
+    assert_eq!(detail["upgrades_entry"], first["entry_id"]);
+    assert_eq!(detail["upgraded_by"], "other-tool");
+    assert_eq!(detail["proposal"]["event_id"], request["id"]);
+    assert!(
+        detail.get("event_id").is_none(),
+        "it is not a second decision"
+    );
+
+    let verify = rig.verify().await;
+    assert_eq!(verify["ok"], true);
+    assert_eq!(verify["signed"].as_array().expect("signed").len(), 1);
+    let signed = row_of(&verify, &event);
+    assert_eq!(signed["outcome"], "promote", "{signed}");
+    assert_eq!(signed["action"], "approve");
+    assert_eq!(signed["adopts"], true);
+    assert_eq!(signed["upgraded"]["entry_id"], reply["chain_head"]);
+    assert_eq!(signed["upgraded"]["by"], "other-tool");
+    assert_eq!(signed["upgraded"]["at"], row["ts"]);
+    assert_eq!(case_of(&verify, CASE)["authority"], "ledger", "{verify}");
+
+    // Either delivery again, in any order, is a plain repeat.
+    for again in [&full, &bare, &full] {
+        let (status, reply) = rig.post(again.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["entry_id"], first["entry_id"]);
+        assert!(reply.get("upgrade").is_none(), "{reply}");
+    }
+    assert_eq!(rig.rows().len(), 2);
+}
+
+#[tokio::test]
+async fn an_upgrade_needs_the_very_request_the_decision_cites() {
+    let request = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+    let mut forged = request.clone();
+    forged["content"] = json!(json!({ "iri": "urn:ngm:class:other" }).to_string());
+    let stranger = sign(
+        &key(0x55),
+        31402,
+        now() - 7_200,
+        &[tag(&["d", CASE]), tag(&["level", "content"])],
+        &json!({ "iri": IRI }).to_string(),
+    );
+    let rig = Rig::human();
+    rig.created(body(CASE, "promote", &event, None)).await;
+    for (what, other, want) in [
+        (
+            "another request of the case",
+            &proposal(CASE, "schema", IRI, None),
+            StatusCode::FORBIDDEN,
+        ),
+        ("edited", &forged, StatusCode::UNAUTHORIZED),
+        ("another signer's", &stranger, StatusCode::FORBIDDEN),
+    ] {
+        let (status, reply) = rig.post(body(CASE, "promote", &event, Some(other))).await;
+        assert_eq!(status, want, "{what}: {reply}");
+        assert_eq!(rig.rows().len(), 1, "{what}: nothing is written");
+    }
+    assert_relay(case_of(&rig.verify().await, CASE), "never presented");
+
+    // The cited request, but signed by a key that is not a listed requester.
+    let event = decide(CASE, id(&stranger), &promote(IRI), now() - 60);
+    let rig = Rig::human();
+    rig.created(body(CASE, "promote", &event, None)).await;
+    let (status, reply) = rig
+        .post(body(CASE, "promote", &event, Some(&stranger)))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["error"], "requester_not_allowed");
+    assert_eq!(rig.rows().len(), 1);
+}
+
+#[tokio::test]
+async fn a_later_delivery_never_lowers_what_is_recorded() {
+    let late = proposal(CASE, "content", IRI, Some(&json!(now() - 600)));
+    let demotion = proposal(CASE, "demotion", IRI, None);
+    let plain = proposal(CASE, "content", IRI, None);
+    for (what, request, action) in [
+        ("signed after the deadline", &late, "promote"),
+        ("does not adopt it", &demotion, "promote"),
+        ("a rejection adopts nothing", &plain, "reject"),
+    ] {
+        let event = decide(
+            CASE,
+            id(request),
+            &json!({ "action": action, "iri": IRI }),
+            now() - 60,
+        );
+        let rig = Rig::human();
+        rig.created(body(CASE, action, &event, None)).await;
+        let before = rig.verify().await;
+        let (status, reply) = rig.post(body(CASE, action, &event, Some(request))).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {reply}");
+        assert_eq!(reply["upgrade"]["recorded"], false, "{what}: {reply}");
+        assert!(reply["upgrade"]["reason"].is_string(), "{what}: {reply}");
+        assert_eq!(rig.rows().len(), 1, "{what}");
+        assert_eq!(rig.verify().await, before, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_of_one_decision_never_takes_another_out_of_force() {
+    // Signed in time, then superseded by the same signer after the deadline. The
+    // Loom has seen no request, so it does not know there was one.
+    let deadline = now() - 600;
+    let request = proposal(CASE, "content", IRI, Some(&json!(deadline)));
+    let first = decide(CASE, id(&request), &promote(IRI), deadline - 10);
+    let second = supersede(CASE, &first, &promote(IRI), deadline + 10);
+    let rig = Rig::human();
+    rig.created(body(CASE, "promote", &first, None)).await;
+    rig.created(body(CASE, "promote", &second, None)).await;
+    let before = rig.verify().await;
+    assert_eq!(row_of(&before, &second)["in_force"], true);
+    let (status, reply) = rig
+        .post(body(CASE, "promote", &first, Some(&request)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["upgrade"]["recorded"], false, "{reply}");
+    assert_eq!(rig.verify().await, before);
+}
+
+#[tokio::test]
+async fn a_row_that_does_not_say_what_it_cites_is_not_upgraded() {
+    use loom_attest_proofgate::ChainedLedger;
+    use loom_domain::{AttestationLedger, GateVerdict, Iri};
+    let request = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+    let rig = Rig::human();
+    ChainedLedger::with_path(&rig.ledger)
+        .attest(&GateVerdict {
+            predicate: "governance-decision:promote".to_owned(),
+            passed: true,
+            detail: Some(
+                json!({
+                    "digest": CASE, "signer": format!("human:{}", pubkey(&human())),
+                    "at": "2026-12-01T09:00:00Z", "event_id": event["id"],
+                    "event_sha256": "ab".repeat(32), "event_action": "promote",
+                    "event_created_at": event["created_at"],
+                })
+                .to_string(),
+            ),
+            subject: Some(Iri::new(CASE)),
+        })
+        .await
+        .expect("an old row");
+    let (status, reply) = rig
+        .post(body(CASE, "promote", &event, Some(&request)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["upgrade"]["recorded"], false, "{reply}");
+    assert_eq!(rig.rows().len(), 1);
+}
+
+/// Deliver every body at the same moment, each on its own task, over a ledger
+/// large enough that reading it takes far longer than starting a task.
+async fn deliver_together(rig: &Rig, bodies: Vec<Value>) -> Vec<(StatusCode, Value)> {
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(bodies.len()));
+    let mut deliveries = Vec::new();
+    for body in bodies {
+        let (router, start) = (rig.env.router(), std::sync::Arc::clone(&start));
+        deliveries.push(tokio::spawn(async move {
+            start.wait().await;
+            let bearer = format!("Bearer {TOKEN}");
+            let headers = [("authorization", bearer.as_str())];
+            let (status, _, reply) =
+                send(router, "POST", "/loom/attest", &headers, Some(body)).await;
+            (status, reply)
+        }));
+    }
+    let mut replies = Vec::new();
+    for delivery in deliveries {
+        replies.push(delivery.await.expect("task"));
+    }
+    replies
+}
+
+async fn padded(rig: &Rig) {
+    use loom_attest_proofgate::ChainedLedger;
+    use loom_domain::{AttestationLedger, GateVerdict};
+    ChainedLedger::with_path(&rig.ledger)
+        .attest(&GateVerdict {
+            predicate: "padding".to_owned(),
+            passed: true,
+            detail: Some(json!({ "padding": "x".repeat(4_000_000) }).to_string()),
+            subject: None,
+        })
+        .await
+        .expect("a large row");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn simultaneous_deliveries_of_one_decision_leave_one_row() {
+    let request = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+    for round in 0..3 {
+        let rig = Rig::human();
+        padded(&rig).await;
+        let bodies = vec![body(CASE, "promote", &event, Some(&request)); 8];
+        let replies = deliver_together(&rig, bodies).await;
+        let created = replies
+            .iter()
+            .filter(|(status, _)| *status == StatusCode::CREATED)
+            .count();
+        assert_eq!(created, 1, "round {round}: {replies:?}");
+        assert_eq!(rig.rows().len(), 2, "round {round}");
+        assert_eq!(rig.verify().await["ok"], true);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn simultaneous_deliveries_with_and_without_the_request_upgrade_at_most_once() {
+    let request = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+    for round in 0..3 {
+        let rig = Rig::human();
+        padded(&rig).await;
+        // On even rounds the decision is there already, so every full delivery is
+        // a candidate for the upgrade.
+        if round % 2 == 0 {
+            rig.created(body(CASE, "promote", &event, None)).await;
+        }
+        let mut bodies = vec![body(CASE, "promote", &event, Some(&request)); 6];
+        bodies.extend(vec![body(CASE, "promote", &event, None); 2]);
+        let replies = deliver_together(&rig, bodies).await;
+        for (status, reply) in &replies {
+            assert!(status.is_success(), "round {round}: {status} {reply}");
+        }
+        let rows = rig.rows();
+        let of = |prefix: &str| {
+            rows.iter()
+                .filter(|(row, _)| row["predicate"].as_str().expect("text").starts_with(prefix))
+                .count()
+        };
+        assert_eq!(of("governance-decision:"), 1, "round {round}");
+        let upgrades = of("governance-decision-upgrade:");
+        assert!(upgrades <= 1, "round {round}: {upgrades} upgrades");
+        if round % 2 == 0 {
+            assert_eq!(upgrades, 1, "round {round}");
+        }
+        let verify = rig.verify().await;
+        assert_eq!(verify["ok"], true);
+        assert_eq!(case_of(&verify, CASE)["authority"], "ledger", "{verify}");
+    }
+}
+
+// --- 7. `ledger` needs a list of requesters -----------------------------------------
+
+#[tokio::test]
+async fn without_a_requester_list_nothing_is_vouched_for() {
+    // The approver signs a request with a second key and approves it.
+    let own = made_up_request_without_deadline();
+    let event = decide(CASE, id(&own), &promote(IRI), now() - 60);
+    let rig = Rig::with(&pubkey(&human()), None);
+    rig.created(body(CASE, "promote", &event, Some(&own))).await;
+    let verify = rig.verify().await;
+    let case = case_of(&verify, CASE);
+    assert_relay(case, "no requester list configured");
+    assert_eq!(case["outcome"], "promote", "still recorded and in force");
+    assert_eq!(row_of(&verify, &event)["adopts"], true);
+}
+
+fn made_up_request_without_deadline() -> Value {
+    sign(
+        &key(0x55),
+        31402,
+        now() - 7_200,
+        &[
+            tag(&["d", CASE]),
+            tag(&["level", "content"]),
+            tag(&["panel", "ontology-governance"]),
+        ],
+        &json!({ "iri": IRI }).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn the_requester_list_is_applied_again_when_the_ledger_is_read() {
+    let request = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+    let rig = Rig::human();
+    rig.created(body(CASE, "promote", &event, Some(&request)))
+        .await;
+    assert_eq!(case_of(&rig.verify().await, CASE)["authority"], "ledger");
+    // The operator takes the key off the list.
+    let rig = rig.restarted(Some(&pubkey(&key(0x44))), "recorder");
+    assert_relay(
+        case_of(&rig.verify().await, CASE),
+        "not one this node loaded",
+    );
+    let rig = rig.restarted(None, "recorder");
+    assert_relay(
+        case_of(&rig.verify().await, CASE),
+        "no requester list configured",
+    );
+    // The list is configured and was never loaded.
+    let unloaded = TestEnvBuilder::new()
+        .with_ledger_path(&rig.ledger)
+        .with_unloaded_attest_requesters(&requesters())
+        .build();
+    let (_, verify) = call(unloaded.router(), "GET", "/loom/attest/verify", None).await;
+    assert_relay(case_of(&verify, CASE), "not one this node loaded");
+    // Listed again, the same row is vouched for again.
+    let rig = rig.restarted(Some(&requesters()), "recorder");
+    assert_eq!(case_of(&rig.verify().await, CASE)["authority"], "ledger");
+}
+
+// --- the reader's edges -------------------------------------------------------------
+
+#[tokio::test]
+async fn a_cited_request_is_named_by_a_full_lower_case_id() {
+    for bad in ["AB".repeat(32), "ab".repeat(31), String::new()] {
+        let event = decide(CASE, &bad, &promote(IRI), now() - 60);
+        let rig = Rig::human();
+        let (status, reply) = rig.post(body(CASE, "promote", &event, None)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}: {reply}");
+        assert_eq!(rig.rows().len(), 0, "{bad:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_expiry_the_relay_would_not_enforce_is_refused_with_the_request() {
+    let level = tag(&["level", "content"]);
+    let past = now() - 600;
+    for (what, tags, content) in [
+        (
+            "only inside fields",
+            vec![tag(&["d", CASE]), level],
+            json!({ "fields": { "iri": IRI, "stale_after": past } }),
+        ),
+        (
+            "without a level",
+            vec![tag(&["d", CASE])],
+            json!({ "iri": IRI, "stale_after": past }),
+        ),
+    ] {
+        let request = sign(&agent(), 31402, now() - 7_200, &tags, &content.to_string());
+        let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+        let rig = Rig::human();
+        let (status, reply) = rig
+            .post(body(CASE, "promote", &event, Some(&request)))
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {reply}");
+        assert_eq!(rig.rows().len(), 0, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn an_appeal_marker_cites_a_request() {
+    let request = proposal(CASE, "content", IRI, None);
+    let event = sign(
+        &human(),
+        31403,
+        now() - 60,
+        &[tag(&["d", CASE]), tag(&["e", id(&request), "", "appeal"])],
+        &promote(IRI).to_string(),
+    );
+    let rig = Rig::human();
+    rig.created(body(CASE, "promote", &event, Some(&request)))
+        .await;
+    let verify = rig.verify().await;
+    assert_eq!(row_of(&verify, &event)["request"], request["id"]);
+}
+
+#[tokio::test]
+async fn an_approve_is_refused_while_signers_are_off() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger = dir.path().join("ledger.jsonl");
+    let env = TestEnvBuilder::new().with_ledger_path(&ledger).build();
+    let (status, reply) = call(
+        env.router(),
+        "POST",
+        "/loom/attest",
+        Some(json!({
+            "case_id": "case-1", "digest": "x", "outcome": "approve",
+            "signer": "human:x", "at": "2026-09-22T12:00:00Z",
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert!(!ledger.exists());
+}
+
+/// Dates the forum's parser reads (nostr-rust-forum `parse_rfc3339_utc`), and
+/// ones it does not, posted through the route.
+#[tokio::test]
+async fn a_requests_deadline_may_be_spelt_as_the_forum_accepts() {
+    const DEADLINE: i64 = 1_790_078_400;
+    for (text, want) in [
+        ("2026-09-22T12:00:00Z", Some(DEADLINE)),
+        ("2026-09-22T12:00:00", Some(DEADLINE)),
+        ("2026-09-22 12:00:00z", Some(DEADLINE)),
+        ("2026-09-22T11:59:60Z", Some(DEADLINE)),
+        ("2026-09-22T12:00:00.75", Some(DEADLINE)),
+        ("2026-09-22T13:00:00+01:00", Some(DEADLINE)),
+        ("2026-09-22T12:00:00.Z", None),
+        ("2026-09-22T12:00:61Z", None),
+        ("2026-09-22T12:00Z", None),
+        ("2026-09-22", None),
+    ] {
+        let request = proposal(CASE, "content", IRI, Some(&json!(text)));
+        let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+        let rig = Rig::human();
+        let (status, reply) = rig
+            .post(body(CASE, "promote", &event, Some(&request)))
+            .await;
+        if let Some(want) = want {
+            assert_eq!(status, StatusCode::CREATED, "{text}: {reply}");
+            assert_eq!(rig.rows()[0].1["proposal"]["stale_after"], want, "{text}");
+            // The expiry row keeps the text and is read back the same way.
+            let rig = Rig::human();
+            rig.created(expiry(CASE, &request)).await;
+        } else {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{text}: {reply}");
+        }
+    }
 }
