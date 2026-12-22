@@ -227,15 +227,26 @@ as the retired Agentbox read it:
   publishes the 31402 request under `d = <digest of the proposal>`, and the
   human's 31403 answers under the same `d`. **A 31403 has no separate digest
   field.** The digest is in the signed event only as the `d` tag.
-- The **content** is JSON whose `action` is the decision. Older publishers
-  wrote `outcome` instead; `action` is read first.
+- An **`e` tag** cites the 31402 request the decision answers: the tag marked
+  `request`, else `appeal`, else the first with no marker. A supersession cites
+  no request; its `e` tag is marked `supersedes`.
+- The **content** is JSON whose `action` is the decision, read exactly as the
+  forum reads it: one string `action`, in lower case; `promote` and `demote`
+  also name their subject in `iri`. An `outcome` key is not read (it was, until
+  22 December 2026, so `{"outcome":"promote"}` passed for a decision the forum
+  finds none in).
 
 So the checks are:
 
+- `case_id` is in its one spelling (`canonical_case_id`): no surrounding
+  whitespace, no `sha256:` prefix, lower case when it is 64 hex characters.
+  Another spelling is `400`. Rows ledgered earlier under another spelling are
+  read as the same case;
 - the event has exactly one `d` tag, and `case_id` equals it exactly;
 - `digest` equals the `d` tag, ignoring an optional `sha256:` prefix and, for a
   64-hex value, letter case (Agentbox sends `sha256:<hex>`; the tag holds the
   bare hex);
+- the ids in the `e` tags read above are 64 lower-case hex (`422` otherwise);
 - `outcome` is the one the signed action means:
 
 | Signed `action` | `outcome` it authorises |
@@ -243,13 +254,54 @@ So the checks are:
 | `promote` | `promote` |
 | `demote` | `demote` |
 | `reject` | `reject` |
-| `approve` | `promote` |
+| `approve`, of a `content` or `schema` proposal | `promote` |
+| `approve`, of a `demotion` proposal | `demote` |
+| `approve`, when the Loom has not seen the proposal or its level is unknown | `approve` |
 | `amend`, `delegate`, `precedent`, anything else | none: `403` |
 
-`approve` is the forum's answer to an ontology amendment, which Agentbox
-applies as a promotion and ledgers as `promote`. The row records the word that
-was actually signed (`event_action`), so an `approve` is never passed off as a
-`promote`.
+An `approve` adopts whatever was proposed, so it cannot be named without the
+proposal. It used to be recorded as `promote` always, an approved demotion
+included. The row records the word that was signed (`event_action`) either way.
+
+### The proposal: `request_event`
+
+A decision is about a proposal, and the 31403 names it only by the event id in
+its `e` tag. The caller may send that proposal, the case's complete signed
+kind-31402, in `request_event`. The Loom then checks:
+
+- the event is well formed, its id and signature hold, its kind is 31402 and
+  its one `d` tag is this case and digest (`422`, `401`, `403` as above);
+- if it declares a `stale_after`, the relay would enforce it: at the top level,
+  whole Unix seconds or RFC 3339 with an offset, with a `level` tag (`422`);
+- with `LOOM_ATTEST_REQUESTERS` set, one of its keys signed it (`403`
+  `requester_not_allowed`; `503` when the set was never loaded);
+- it is **the very event the decision cites** (`403`). For a supersession, which
+  cites none, that is the request its chain began with.
+
+Nothing is written when a check fails. When all pass, the row keeps the
+proposal's facts, and the Loom can say whether the decision **adopts** it, by
+the forum's rule: `approve` adopts a `content`, `schema` or `demotion`
+proposal, `promote` a `content` or `schema` one, `demote` a `demotion`; an `iri`
+in the decision must be the proposal's subject, byte for byte; nothing else
+adopts anything. The subject is read as the forum's client reads it, for a
+request on the `ontology-governance` panel: the content's `iri`, else a
+`context_url` tag that is a `urn:` IRI.
+
+Send the request with the **first** delivery of a decision: a repeat is answered
+with the row the event already has, which does not change. The Loom also finds
+the request itself when an earlier row of the case (an expiry, or a decision this
+one supersedes) recorded it. Without the request the decision is ledgered as
+before, and `verify` leaves it to the relay.
+
+**Which code decides.** The contract's one author is the forum's crate
+`nostr-bbs-core`. The Loom restates four of its rules in
+`crates/loom-facade/src/routes/proposal.rs`, because the newest published release
+(1.0.0-beta.24) was cut before `decision_adopts_proposal` and
+`expired_proposal_refusal` were added. The forum's shared vectors for both are
+copied under `crates/loom-facade/tests/fixtures/governance-contract/`, pinned by
+commit and SHA-256, and posted through the real route by
+`tests/decision_proposal.rs`. Replace the module with the crate when a release
+has the functions.
 
 ### What the row records
 
@@ -264,9 +316,23 @@ ignored. The row's `detail` (a JSON string, as before) becomes:
   "event_id": "…the event's id…",
   "event_sha256": "…",
   "event_action": "promote",
-  "event_created_at": 1790000060
+  "event_created_at": 1790000060,
+  "event_supersedes": null,
+  "event_request": "…the id of the 31402 it cites…",
+  "event_iri": "urn:ngm:class:…",
+  "proposal": {
+    "event_id": "…the same id…", "signed_by": "<64-hex public key>",
+    "signer_checked": false, "level": "content",
+    "subject": "urn:ngm:class:…", "stale_after": 1791244800
+  }
 }
 ```
+
+- `event_request` is `null` when the event cites none. `event_iri` is there when
+  the content names one, and `proposal` when the Loom has verified the request.
+- The row's own `passed` is `true` only for a `promote` that the Loom checked
+  adopts its proposal and was signed in time. It used to be `true` for every
+  promote.
 
 - `signer` is `human:` followed by the **hex** key, not an `npub`, for the same
   reason the roster is hex. The corpus pages name the same person as
@@ -292,10 +358,15 @@ ledger holds rows written from a verified event it also lists them:
   "signed": [
     {"seq": 0, "entry_id": "…", "case_id": "4f1c…6f",
      "event_id": "…", "event_sha256": "…", "signer": "human:…",
-     "outcome": "promote", "event_created_at": 1797865009, "in_force": true},
+     "outcome": "promote", "action": "promote", "request": "…",
+     "subject": "urn:ngm:class:…",
+     "proposal": {"event_id": "…", "signed_by": "…", "signer_checked": false,
+                  "level": "content", "subject": "urn:ngm:class:…", "stale_after": null},
+     "adopts": true, "event_created_at": 1797865009, "in_force": true},
     {"seq": 1, "entry_id": "…", "case_id": "4f1c…6f",
      "event_id": "…", "event_sha256": "…", "signer": "human:…",
-     "outcome": "reject", "event_created_at": 1797865109, "in_force": false,
+     "outcome": "reject", "action": "reject", "request": "…",
+     "event_created_at": 1797865109, "in_force": false,
      "relay_would_refuse": "case_already_decided"}
   ],
   "cases": [
@@ -306,16 +377,26 @@ ledger holds rows written from a verified event it also lists them:
                    "event_created_at": 1797865009, "entry_id": "…", "seq": 0}],
      "chain": [{"signer": "human:…", "outcome": "promote", "event_id": "…",
                 "event_created_at": 1797865009, "entry_id": "…", "seq": 0}],
+     "chain_length": 1, "refused_count": 1,
      "refused": [{"signer": "human:…", "outcome": "reject", "event_id": "…",
                   "event_created_at": 1797865109, "entry_id": "…", "seq": 1,
                   "relay_would_refuse": "case_already_decided"}]}
-  ]
+  ],
+  "page": {"offset": 0, "limit": 100, "signed_total": 2, "cases_total": 1,
+           "next_offset": null}
 }
 ```
 
+`signed` and `cases` come a page at a time: `?limit=` (1 to 200, default 100) and
+`?offset=` apply to both lists, `page.next_offset` is the next offset or `null`,
+and `?case_id=` asks for one case. A `limit` outside that range is `400`. `ok`,
+`length` and every standing are worked out from the whole ledger whatever the
+page. One case lists at most 50 decisions in `chain` (the newest) and in
+`refused` (the first); `chain_length` and `refused_count` are the full counts.
+
 Fetch each `event_id` from the relay, check it is a kind-31403 by that key,
-and compare its hash. A ledger with no signed row has no `signed` key, so the
-answer is byte-for-byte what it was.
+and compare its hash. A ledger with no signed row has no `signed`, `cases` or
+`page` key, so the answer is byte-for-byte what it was.
 
 ### A repeated event
 
@@ -382,17 +463,21 @@ afterwards.
 ## 4. What is not verified, and known limits
 
 - **The digest is taken on trust as far as the `d` tag.** The Loom checks that
-  the request's digest is the value the human signed as `d`. It never sees the
-  proposal, so it cannot check that `d` really is the hash of what was applied.
+  the request's digest is the value the human signed as `d`. It does not see the
+  change that was applied, so it cannot check that `d` really is the hash of what was applied.
   Agentbox checks that before it writes (`canonicalDigest(proposal.digest)`
   against the `d` tag).
-- **The 31402 request is not seen.** The Loom does not check the `e` tag, the
-  panel, or that an `approve` answered an ontology amendment rather than some
-  other case. A listed signer's `approve` on any case can be ledgered as a
-  `promote` for that case's `d`. The row says `event_action: "approve"`.
-- **The subject IRI is not bound.** The content's `iri` is signed but is not in
-  the request and is not compared or recorded.
-- **`at` is not verified.** It is recorded as sent. The event's own
+- **The 31402 request is seen only when the caller sends it.** Without it the
+  Loom records which request the decision cites and which subject it names, and
+  checks neither: `authority` is `relay`. With it, the Loom has checked the
+  signed request against the signed decision (section 2). It still cannot tell
+  whether the relay holds that request, or, without `LOOM_ATTEST_REQUESTERS`,
+  whose key signed it (`proposal.signer_checked: false`).
+- **Nothing is checked about the corpus.** No row says that the change was
+  applied, or that what was applied is what was proposed.
+- **`at` is not verified.** It must be an RFC 3339 date and time with an offset,
+  at most 64 bytes (`400` otherwise, signers on or off), and is recorded as sent.
+  `case_id`, `digest` and `signer` are at most 256 bytes. The event's own
   `created_at` is recorded beside it as `event_created_at`. It
   is checked against the clock only in the direction the Loom can establish:
   more than seven days ahead is refused (see the next item).
@@ -409,7 +494,7 @@ afterwards.
   - `request_event` carries the case's complete signed kind-31402 request:
     its id and signature verify (else 401), its `d` tag is the `case_id` and
     the `digest` (else 403), and its content's `stale_after` is Unix seconds or
-    RFC 3339 with an offset (else 422). The Loom keeps no record of cases, so
+    RFC 3339 with an offset, beside a `level` tag (else 422). The Loom keeps no record of cases, so
     this is how it knows the case exists and when it expires. Unless
     `LOOM_ATTEST_REQUESTERS` is set (below) it does not check who signed the
     request, or that the relay holds it;
@@ -421,9 +506,10 @@ afterwards.
   The row admits nothing (`passed: false`, `detail.signed: false`, no signer,
   no event id, so it is not in `verify`'s `signed` list) and records
   `expired_by` (the caller), `request_event_id`, `request_signed_by`,
-  `request_signer_checked` and `stale_after`. It is
-  refused with 409 `expiry_refused_signed_case` when the case already has a
-  signed row. The same expiry twice is one row. An `expired` request that
+  `request_signer_checked`, `stale_after` and the request's facts as
+  `proposal`. It is refused with 409 `expiry_refused_signed_case` when the case
+  already has a signed decision, unless that decision was signed after the
+  deadline or cites no request: neither decides the case. The same expiry twice is one row. An `expired` request that
   carries a decision event is still 403: no signed action stands for an expiry.
 - **What an expiry attests, exactly.** That a named, authenticated caller
   presented a syntactically valid signed kind-31402 request for this case id
@@ -468,8 +554,8 @@ afterwards.
   (201): the ledger is a record. Only the same event id twice is de-duplicated
   (200). Chain order is the Loom's *arrival* order, not the relay's, and
   `GET /loom/attest/verify` never reports as in force a decision the relay
-  would not have accepted. The rules it applies, read at nostr-rust-forum
-  **6cb84b88**:
+  would not have accepted. The rules it applies are the forum's (line numbers
+  below are those of nostr-rust-forum **6cb84b88**):
   - *The marker.* A superseding 31403 carries an `e` tag whose **fourth
     element** is `supersedes`: `["e", <event id>, <relay hint>, "supersedes"]`;
     the first such tag names the target
@@ -495,6 +581,17 @@ afterwards.
     the chain can be (`supersession_target_already_superseded`,
     `governance.rs:1477`). The Loom marks each with the same token, and a
     target the Loom marked refused counts as not held.
+  - *The request.* A first-order decision that cites no request is refused by the
+    relay as `decision_cites_no_request`. The Loom marks it with that token.
+  - *Expiry.* A decision signed after its proposal's `stale_after` is refused by
+    the relay as `proposal_expired`: a first-order one whatever it says, a
+    rejection included (the proposal closes without a decision), and a
+    supersession unless it rejects. The event's own signed `created_at` counts,
+    not when it was delivered, and the expiry second itself is in time. The Loom
+    marks the row `relay_would_refuse: "proposal_expired"`. The deadline is that
+    of the request the decision cites, when the Loom has verified it; otherwise
+    the one the case's expiry row relied on. When that expiry relied on a
+    different request, the case is the relay's to settle, and says so.
   - *Storage.* The relay keeps one 31403 per `(kind, signer, d)`, the greatest
     `created_at`, ties to the lowest id (`relay_do/storage.rs:38-47`). A
     supersession that would lose to the same signer's stored event on that case
@@ -506,18 +603,32 @@ afterwards.
   - *The outcome in force* is the head of the chain from the case's root
     (the first first-order decision) along accepted supersessions. Its row has
     `in_force: true`. `cases[]` gives it as `outcome` and `standing` (a
-    one-element list), the whole chain as `chain` (root first), and the events
+    one-element list), the chain as `chain` (root first), and the events
     the relay would refuse as `refused`. `conflicting` is always `false`.
-  - **`authority`.** `ledger` means everything the answer rests on is
-    something the Loom checked: a chain of one signer's own decisions and
-    nothing refused. `relay` means the relay is the authority, and `reason`
-    says why: a link by a different signer (the relay accepts it only from a
-    strictly higher governance role, `governance.rs:1483` and
-    `broker::supersede_authority`; the Loom has a roster of keys and no roles);
-    events the Loom would mark refused (judged in its arrival order); a
-    supersession that arrived before the event it supersedes (the relay may
-    have received them the other way round); or no first-order decision at all
-    (`outcome: null`).
+    `outcome` is `null` when the decision in force does not adopt its proposal
+    and does not reject it either (a `promote` of a demotion, a decision about
+    another subject): the relay records such a decision, and it changes nothing.
+  - **`authority`.** `ledger` means that the Loom itself checked the decision in
+    force against the proposal it answers, and that nothing it knows of puts the
+    answer in doubt. Every one of these holds:
+    1. the ledger's chain verifies (`ok: true`);
+    2. the decision cites a signed 31402 that the Loom verified, and adopts it:
+       the verb fits its level and the subject is its subject;
+    3. it was signed before the proposal expired;
+    4. the chain is one signer's own decisions, all about that one request, and
+       that signer did not sign the request;
+    5. with `LOOM_ATTEST_REQUESTERS` set, one of its keys signed the request;
+    6. nothing in the case was refused in an order that only the relay knows, and
+       no expiry of the case relied on another request.
+
+    `relay` means anything else, and `reason` says what: most often that the
+    request was never presented to the Loom. A rejection is always `relay`: it
+    adopts nothing, so there is no change for the Loom to have checked. So is
+    every case whose rows were written before the Loom recorded the request.
+  - **What `ledger` does not mean.** It is a statement about signed bytes the
+    Loom holds, not about the relay. The list that follows is still the relay's
+    alone, for a case with `authority: "ledger"` too: before acting on one, a
+    consumer that needs those facts asks the relay.
   - **What the Loom cannot establish.** Whether a signer's role permits a
     supersession; whether the relay received events in the Loom's order;
     whether the relay accepted the root at all (the case existing, being open,
@@ -528,21 +639,27 @@ afterwards.
     (`CASE_STATES_OPEN_TO_DECISION`, `governance.rs:1597`, `:1671`). The Loom
     does not read appeals and would mark that decision `case_already_decided`; and anything the relay holds that was never sent
     to the Loom. Settle those against the relay's decision chain.
-  - **Changes of meaning in the response.** `in_force` is now the
+  - **Changes of meaning in the response, 22 December 2026.** `authority:
+    "ledger"` now requires the checked proposal; it used to be given to any
+    single signer's undisputed chain, whatever it cited. `outcome` can be
+    `approve`, or `null` beside a decision in force. A decision signed after the
+    deadline is no longer in force. `case_id` is given in its one spelling. The
+    lists are paged. Added: `signed[].action`, `request`, `subject`, `proposal`
+    and `adopts`, `cases[].chain_length` and `refused_count`, and `page`.
+  - **Changes of meaning in the response, 21 December 2026.** `in_force` is now the
     chain head, not "the signer's newest event"; `cases[].standing` holds one
     entry, not one per signer; `cases[].conflicting` is always `false` (a
     higher-rank supersession used to read as `conflicting: true` with no
     outcome). Added: `signed[].supersedes`, `signed[].relay_would_refuse`,
     `cases[].chain`, `cases[].refused`, `cases[].authority`, `cases[].reason`.
-  - **Which relay this models.** The rules above are those of nostr-rust-forum
-    commit **6cb84b88**, which is
-    **not on the forum's `main`**. A live
-    relay running an older forum keeps different rules: at forum `main` there is
+  - **Which relay this models.** The rules above are those of nostr-rust-forum's
+    `main` at **1ec52580** (22 December 2026), which contains 6cb84b88. A live
+    relay running an older build keeps different rules: before 6cb84b88 there was
     no `case_already_decided` gate, so a same-signer second first-order decision
-    is accepted and the newest `created_at` of that signer is the one stored.
-    `verify` then names the first decision where that relay holds the second.
-    Until the forum branch is deployed, read `verify` as "what a relay at
-    6cb84b88 would hold", and ask the relay itself which decision stands.
+    was accepted and the newest `created_at` of that signer was the one stored;
+    the refusal of late decisions is more recent still. `verify` then names the first
+    decision where that relay holds the second. The Loom cannot see which build a
+    relay runs; ask the relay which decision stands.
   - **Ledgers written before this version.** Rows written by the Loom at
     `origin/main` (7350f79 and earlier) record `event_id`, `event_sha256`,
     `event_action` and `event_created_at`, but not `event_supersedes` and not
@@ -561,6 +678,10 @@ afterwards.
        Before this rule, `verify` read such a supersession as a second
        first-order decision and named the **first** outcome, which is the one
        the relay had replaced.
+    3. A row without `event_request` does not say which request it answers. Its
+       case reports `authority: "relay"`, and an `approve` it recorded as a
+       promotion reads `outcome: "approve"`, since it may have approved a
+       demotion.
   - **The date bound, at read time.** A row whose event `created_at` is more
     than seven days after the moment the row was ledgered (the entry's `ts`) is
     marked `relay_would_refuse: "decision_event_created_at_out_of_window"` and
@@ -568,7 +689,8 @@ afterwards.
     so it neither decides the case nor can be superseded. `POST` refuses such an
     event; this applies the same bound to rows ledgered before `POST` did. A
     refusal for a date is a fact about the clock, so it does not by itself make
-    the case's `authority` `relay`.
+    the case's `authority` `relay`. The same goes for `proposal_expired` and
+    `decision_cites_no_request`, which follow from the event alone.
   Pinned by `a_second_first_order_decision_by_the_same_signer_is_recorded_but_never_in_force`,
   `the_loom_reads_its_own_arrival_order_for_two_first_order_decisions`,
   `a_second_signers_first_order_decision_on_a_decided_case_is_not_in_force`,
@@ -591,14 +713,20 @@ afterwards.
   `a_promote_dated_decades_ahead_is_never_in_force_and_the_later_reject_is`,
   `a_decision_dated_inside_the_bound_at_the_time_it_was_ledgered_stays_in_force`,
   `a_row_written_now_records_event_supersedes_so_it_is_never_read_as_an_old_row`, and
-  `two_contradictory_signed_decisions_for_one_case_are_both_ledgered_and_readers_see_both`.
-- **A signed decision replaces an expiry.** A valid signed decision for a case
-  that has an expiry row is ledgered as usual, and its detail names the expiry
-  row in `replaces_expiry`. The case's outcome is the signed decision; the
-  expiry row stays in the chain as history. A human's signed decision is never
-  pre-empted by an unsigned event.
-- **Self-signed decisions.** Agentbox refuses a decision signed by its own
-  key. The Loom only knows the roster; do not list an agent's key in it.
+  `two_contradictory_signed_decisions_for_one_case_are_both_ledgered_and_readers_see_both`,
+  and, for the proposal, the deadline, the spellings and the pages, by
+  `tests/decision_proposal.rs`.
+- **A decision signed in time replaces an expiry; a late one does not.** A valid
+  signed decision for a case that has an expiry row is ledgered either way. When
+  it was signed before the proposal expired, however late it was delivered, its
+  detail names the expiry row in `replaces_expiry` and the case's outcome is the
+  signed decision; the expiry row stays in the chain as history. When it was
+  signed after the deadline it is recorded, never in force, and the expiry
+  stands. (Until 22 December 2026 it replaced the expiry too, which the forum's
+  relay does not do.)
+- **Self-signed decisions.** The relay refuses a decision by the key that signed
+  the request. The Loom records one and reports `authority: "relay"` for it, when
+  it has seen the request. Do not list an agent's key in the roster.
 - **Revocation is by restart.** Both the token file and the roster are read at
   start. There is no expiry or rotation mechanism; rotate by editing the file
   and restarting.
@@ -624,7 +752,9 @@ afterwards.
   tokens off, which is the state in question, no route is authenticated. The
   shipped `deploy/compose.profile-a.yml` reads `true` until an operator sets
   one of them. `/health` also reports build and data-directory paths
-  (`build.ruvector_path`, the graph `error`), which this change does not alter.
+  (`build.ruvector_path`). Of the graph it gives counts and one fixed sentence when
+  the graph did not load; the text of a statement that was left out or refused is
+  only in `GET /loom/generation`, shortened.
 - **No rate limiting.** Failed attempts are not counted or slowed.
 - **The generation reloader does not send a token yet.**
   `reload_published_generation` proves a reload by calling

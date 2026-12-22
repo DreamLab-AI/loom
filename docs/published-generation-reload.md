@@ -249,7 +249,13 @@ to ten minutes of delay) fetches visionGraph, resolves `origin/HEAD`, and exits 
 that generation is already installed and verifies. Otherwise it builds from a clean detached clone
 with the `ontomark` release that the revision's own publish workflow names (tag and sha256; the
 release repository stays the Loom's). `deploy/ontomark-release.env` is the fallback when the revision
-names none, and the override with `LOOM_ONTOMARK_PIN=local`. The binary is sha256-verified and cached
+names none, and the override with `LOOM_ONTOMARK_PIN=local`. Either way the release must be a line of
+`deploy/ontomark-allowed.txt` (tag, asset, sha256): whoever can change the corpus can change that
+workflow's tag and sha256 together, so the workflow only chooses among releases a reviewed change to
+the Loom has allowed. **When visionGraph moves to a release that is not listed, the nightly refuses,
+writes `last-failure` with `step=ontomark pin`, and the installed generation stays until the line is
+added and the checkout updated.** The profile must be a regular file of the revision; its sha256 is
+logged, and a symbolic link on its path is refused. The binary is sha256-verified and cached
 under `~/.local/state/loom/ontomark/<tag>/`. The nightly uses the flags below, builds the semantic database with
 `promote_vault_build`,
 renames the finished bundle to `~/.local/state/loom/bundles/<sha>` and runs `promote_generation`. The
@@ -317,17 +323,24 @@ A graph store loads a bundle's Turtle in one of three ways:
   predicate), a blank-node subject, and an invalid object of any predicate not on the list:
   `skos:broader`, `vc:isPartOf`, `vc:hasPart`, `prov:wasDerivedFrom`, the `rdf:`, `rdfs:` and `owl:`
   terms, the deprecation and status predicates, and a predicate in a namespace nobody has met.
-  `graph.available` is `false` and `graph.error` names the statement and why, and SPARQL and label
-  search fall back. A promotion refuses the bundle.
+  `graph.available` is `false`, `graph.error` says only that the graph did not load, and SPARQL and
+  label search fall back. The statement and why are in `GET /loom/generation` (which needs a caller
+  token when tokens are on) under `graph.error`, cut to 300 characters, and in the start-up log. A
+  promotion refuses the bundle.
 - **In part.** A statement whose predicate is on the allowlist (`DROPPABLE_OBJECT_PREDICATES` in
   `loom-graph-oxigraph`: today `dcterms:source` alone, the one predicate the real bundle needs), whose
   subject is a named node and whose object is the invalid term (such as an unencoded `[` in a
   `dc:source` URL), and an `owl:Axiom` annotation of such a property whose `owl:annotatedTarget` is
   that IRI and whose other statements are citation detail (`vc:sourceLocator`, `vc:sourceRel`,
-  `vc:sourceAt`; left out as a unit), are left out, up to 64. Then
-  `graph.rejected_statements` is the exact count, `graph.rejected` its first eight, `graph.partial`
+  `vc:sourceAt`; left out as a unit), are left out, up to 64. An annotation is a unit only when
+  `owl:Axiom` is its one type and it has one property, one source and one target. A second type
+  refuses the whole graph: it says the node is something else as well, and dropping the annotation
+  would silently drop that. Then
+  `graph.rejected_statements` is the exact count, `graph.partial`
   and `generation.partial` are `true`, and the MCP manifest's `degraded` list names `graph-partial`.
-  The bundle digests still name the whole bundle.
+  The bundle digests still name the whole bundle. `/health` needs no token, so it gives the count
+  and never the text of a statement; `GET /loom/generation` lists the first eight under
+  `graph.rejected`, each cut to 300 characters.
 
 The promotion log line (`promote_generation`) carries `rejected_count`, every left-out statement as
 `rejected_statements` (file, subject, predicate, object, reason) and `served_graph_digest`; all
@@ -335,8 +348,9 @@ three are absent when nothing was left out.
 
 ## What `/health` says about the producer, and when ontomark releases
 
-`GET /health` reports `producer`: the ontomark CLI release the nightly builds with
-(`ontomark_release`, from `deploy/ontomark-release.env`), the `ontomark-compile` crate the
+`GET /health` reports `producer`: the ontomark CLI release in `deploy/ontomark-release.env` when this
+binary was built (`ontomark_release`: what the nightly uses when visionGraph's workflow names none;
+the release that built the served bundle is `generation.built_by`), the `ontomark-compile` crate the
 workspace pins (`ontomark_compile`), the sha256 of the vendored adversarial fixture's `SHA256SUMS`
 (`adversarial_fixture_manifest_sha256`), and `private_name_conformance_active`: whether
 `tests/ontomark_adversarial_bundle.rs` `no_read_path_exports_a_private_name` runs for that pin.
@@ -346,7 +360,11 @@ That test holds these values to the test file and the workspace manifest
 drift from what is tested.
 
 Today (pin `v0.16.0`) the test is **not** active: 0.16.0 publishes a source `locator` naming a
-private page as written (`vc:sourceLocator`), so the Loom serves that text, and the vendored fixture
+private page as written (`vc:sourceLocator`), so the Loom serves that text over SPARQL wherever the
+source's address loads. The ignored test would pass under 0.16.0 only because the fixture's one such
+locator is on an address that does not load, so do not un-ignore it for passing;
+`a_private_name_in_the_locator_of_a_loadable_source_leaks_exactly_while_we_say_so` pins the leak
+itself, and fails when a new ontomark stops it. The vendored fixture
 is an early copy (`SHA256SUMS` sha256 `cf8dba8c…112f`), from before ontomark's fail-closed
 visibility ruling.
 
@@ -365,7 +383,7 @@ strict Turtle check), in one change:
    digest. Set `producer::VENDORED_ADVERSARIAL_MANIFEST_SHA256` to it.
    The released bundle is contract 3, under which free text is published as written: review what
    the Loom's test reads from `never_exported` before you rely on it.
-3. Remove the `#[ignore]` from `no_read_path_exports_a_private_name` and set
+3. Add the release to `deploy/ontomark-allowed.txt`, then remove the `#[ignore]` from `no_read_path_exports_a_private_name` and set
    `producer::PRIVATE_NAME_CONFORMANCE_ACTIVE` to `true`; the health test fails until both move.
 4. Run `cargo test -p loom-facade --test ontomark_adversarial_bundle`; every test must pass with
    none ignored. Then rebuild and redeploy: `/health` should show
