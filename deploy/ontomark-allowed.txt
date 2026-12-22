@@ -1,0 +1,13 @@
+# The ontomark releases the nightly promotion may download and run, one a line:
+#
+#   <release tag> <asset name> <sha256 of the asset>
+#
+# The corpus revision being built names the release it wants in its own publish
+# workflow (deploy/ontomark-pin.sh). Whoever can change the corpus can change that
+# pin, tag and sha256 together, so it only chooses among the lines below; a
+# release that is not here is refused, and the installed generation stays.
+#
+# To allow a new release, take the sha256 from the release itself (the asset's
+# digest in the GitHub release of DreamLab-AI/ontomark, or its .sha256 file), check
+# the asset against it, and add the line here in a reviewed change to the Loom.
+v0.16.0 ontomark-x86_64-unknown-linux-gnu e6270b71f0109001badb480134fdff615530d359fcd9f15f070ba6d6527c30ed

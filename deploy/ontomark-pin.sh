@@ -18,6 +18,10 @@
 #   Reads the same four lines from stdin and returns: 0 usable pin (tag and
 #   sha256 both present, sha256 64 lowercase hex); 3 the workflow names no tag
 #   (caller may fall back); 4 a tag without a valid checksum (caller must refuse).
+# ontomark_pin_allowed TAG ASSET SHA256 LIST
+#   Returns 0 when LIST (deploy/ontomark-allowed.txt) has that exact line. The
+#   workflow gives a tag and a checksum together, so its checksum proves only that
+#   the download is what the workflow's author meant: the list is the Loom's own.
 
 ontomark_pin_parse() {
     sed -n -E \
@@ -36,4 +40,8 @@ ontomark_pin_check() {
     [[ -n "$tag" ]] || return 3
     [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || return 4
     return 0
+}
+
+ontomark_pin_allowed() {
+    [[ -f "$4" ]] && grep -qxF -- "$1 $2 $3" "$4"
 }

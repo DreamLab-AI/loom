@@ -1,5 +1,10 @@
 # RUST-ARCHITECTURE — the Ontology Loom serving node, Rust realisation
 
+> **Erratum (2026-12-21):** the workspace has eleven crates (it adds `loom-mcp`, `loom-client` and
+> `loom-bench`). There is no `flake.nix`; images are built by `deploy/Dockerfile`. One adapter depends
+> on another: `loom-vector-ruvector` on `loom-embed-xinference`, under `pg-write` only. The ledger is a
+> SHA-256 chained JSONL file, not ProofGate, written by build and CI jobs and by the running façade.
+
 **Status:** Design (implementation blueprint). **Companions:** [PRD-027](./PRD-027-rust-loom-reengineering.md) (why + scope), [ADR-137](./ADR-137-loom-rust-replatform.md) (the decision + deployment resolution), [ddd-ontology-loom-context.md](./ddd-ontology-loom-context.md) (bounded-context / aggregate mapping). **Supersedes nothing** — it is the buildable projection of the substrate change those three govern.
 **Governing prior art (honour, do not relitigate):** [ADR-135](./ADR-135-ontology-loom-node.md) (node boundary, model-is-a-URL, generation discipline, Deployment A/B), [ADR-136](./ADR-136-loom-tooling-allocation.md) (RuVector-behind-the-markdown, keep oxigraph SPARQL, HNSW as gated third signal, gate → ProofGate, Whelk-rs build-time authority).
 **Audience:** the implementation mesh. This document is the source you build from. Where it says *port*, write the trait exactly; where it says *shipped* it exists in Python today and is being carried over; where it says *planned/gated* it is new and lands behind a benchmark flag.

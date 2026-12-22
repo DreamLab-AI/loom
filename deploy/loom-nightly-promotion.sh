@@ -24,7 +24,11 @@
 # The ontomark pin comes from the corpus revision being built (its publish
 # workflow, see deploy/ontomark-pin.sh), because the vocabulary format moves with
 # the tool and an old pinned build cannot read a newer corpus. deploy/ontomark-release.env
-# is the fallback, used when that revision names no tag, and the override.
+# is the fallback, used when that revision names no tag, and the override. Either way
+# the release must be listed, tag, asset and sha256, in deploy/ontomark-allowed.txt:
+# whoever writes the corpus chooses among the releases the Loom allows, and cannot
+# name a tool of their own. When visionGraph moves to a release that is not listed,
+# the nightly fails, visibly, until a reviewed change to the Loom adds it.
 #
 # A failed build is made visible: the tool's stderr tail goes to the log (journal)
 # and to $LOOM_STATE_DIR/last-failure, which a successful run removes. The build's own
@@ -55,6 +59,14 @@ BIN="$LOOM_HOME/target/release"
 log() { printf '%s loom-nightly: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
+# record_failure STEP EXIT TEXT: what the next reader of $STATE_DIR/last-failure sees.
+record_failure() {
+    printf 'time=%s\nstep=%s\nexit=%s\ngeneration=%s\nontomark=%s\npin_from=%s\n--- stderr tail ---\n%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "${WANT:-?}" "${ONTOMARK_RELEASE_TAG:-?}" \
+        "${PIN_ORIGIN:-?}" "$3" >"$STATE_DIR/last-failure.tmp" \
+        && mv "$STATE_DIR/last-failure.tmp" "$STATE_DIR/last-failure"
+}
+
 # run_step NAME STDERR_FILE CMD...: run a build step with its stderr captured, then
 # replayed. On failure the tail of that stderr goes to the log (so the journal
 # has it) and to $STATE_DIR/last-failure, and the script exits non-zero. A
@@ -74,11 +86,7 @@ run_step() {
         tail_text="$(tail -n "$FAIL_TAIL_LINES" "$errfile" 2>/dev/null | tr -d '\000')"
         log "ERROR: $name failed (exit $rc) for ${WANT:-?} with ontomark ${ONTOMARK_RELEASE_TAG:-?}"
         while IFS= read -r line; do log "  $name: $line"; done <<<"$tail_text"
-        {
-            printf 'time=%s\nstep=%s\nexit=%s\ngeneration=%s\nontomark=%s\npin_from=%s\n--- stderr tail ---\n%s\n' \
-                "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$name" "$rc" "${WANT:-?}" "${ONTOMARK_RELEASE_TAG:-?}" \
-                "${PIN_ORIGIN:-?}" "$tail_text"
-        } >"$STATE_DIR/last-failure.tmp" && mv "$STATE_DIR/last-failure.tmp" "$STATE_DIR/last-failure"
+        record_failure "$name" "$rc" "$tail_text"
         exit "$rc"
     fi
 }
@@ -97,6 +105,7 @@ source "$LOOM_HOME/deploy/ontomark-release.env"
 : "${ONTOMARK_RELEASE_REPO:?}" "${ONTOMARK_RELEASE_TAG:?}" "${ONTOMARK_ASSET:?}" "${ONTOMARK_SHA256:?}"
 # shellcheck source=deploy/ontomark-pin.sh
 source "$LOOM_HOME/deploy/ontomark-pin.sh"
+ALLOWED="$LOOM_HOME/deploy/ontomark-allowed.txt"
 PIN_MODE="${LOOM_ONTOMARK_PIN:-corpus}"
 PIN_WORKFLOW="${LOOM_PIN_WORKFLOW:-.github/workflows/publish.yml}"
 case "$PIN_MODE" in corpus | local) ;; *) die "LOOM_ONTOMARK_PIN must be corpus or local, not $PIN_MODE" ;; esac
@@ -128,8 +137,9 @@ if [[ "$PIN_MODE" == corpus ]]; then
         ontomark_pin_check <<<"$PIN_TEXT" || rc=$?
         case "$rc" in
             0)
-                # The corpus chooses the version (tag, asset name, digest). It does not choose
-                # where the binary comes from: the repository stays the Loom's own, reviewed value.
+                # The corpus chooses the version (tag, asset name, digest), among those the
+                # Loom allows (below). It does not choose where the binary comes from: the
+                # repository stays the Loom's own, reviewed value.
                 while IFS='=' read -r key value; do
                     case "$key" in
                         ONTOMARK_RELEASE_REPO)
@@ -159,6 +169,11 @@ if [[ "$PIN_MODE" == corpus ]]; then
     fi
 fi
 log "ontomark pin $ONTOMARK_RELEASE_TAG from $PIN_ORIGIN"
+if ! ontomark_pin_allowed "$ONTOMARK_RELEASE_TAG" "$ONTOMARK_ASSET" "$ONTOMARK_SHA256" "$ALLOWED"; then
+    REFUSAL="ontomark $ONTOMARK_RELEASE_TAG $ONTOMARK_ASSET $ONTOMARK_SHA256 (from $PIN_ORIGIN) is not in deploy/ontomark-allowed.txt; refusing to download or run it"
+    record_failure "ontomark pin" 1 "$REFUSAL"
+    die "$REFUSAL"
+fi
 
 # 3. The pinned ontomark, checksum-verified, cached by tag.
 ONTOMARK="$STATE_DIR/ontomark/$ONTOMARK_RELEASE_TAG/ontomark"
@@ -195,7 +210,18 @@ log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
 # the closure that is published (.github/workflows/publish.yml, step
 # "ontomark build → artefacts + content staging", on origin/main):
 #
-#   from the publish workflow (same flags, same order):
+#   from the publish workflow (same flags, same order; checked against
+#   visionGraph origin/main 29d6a86dc on 2026-12-20):
+#     --profile FILE            ontology/profile/profile.yaml of the revision
+#                               being built (publish.yml has passed it since
+#                               visionGraph 342cb3add, 15 Dec 2026). ontomark
+#                               reads the path from the working directory, not
+#                               from --repo, so it is given inside the clone. A
+#                               revision without the file predates it and its
+#                               own workflow passed no --profile: none is passed.
+#                               It must be a regular file of that revision: a
+#                               symbolic link anywhere on its path would read
+#                               something nobody reviewed, and is refused.
 #     --vault all               both vaults; the default is `knowledge` only and
 #                               would silently build fewer pages
 #     --out DIR                 the bundle (the workflow's `site-data`; here a
@@ -216,7 +242,18 @@ log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
 # The publish workflow's `ontomark validate --vault all` and
 # `ontomark repair bodies --vault all --check` are gates on the source, not part
 # of the build, and are left to visionGraph's CI.
-run_step "ontomark build" "$WORK/build.err" "$ONTOMARK" --repo "$WORK/src" build \
+PROFILE_ARGS=()
+PROFILE_PATH=ontology/profile/profile.yaml
+for part in ontology ontology/profile "$PROFILE_PATH"; do
+    [[ ! -L "$WORK/src/$part" ]] || die "$SHA has a symbolic link at $part; refusing to build with a profile from elsewhere"
+done
+if [[ -f "$WORK/src/$PROFILE_PATH" ]]; then
+    PROFILE_ARGS=(--profile "$WORK/src/$PROFILE_PATH")
+    log "profile sha256 $(sha256sum "$WORK/src/$PROFILE_PATH" | cut -d' ' -f1) ($PROFILE_PATH of $SHA)"
+else
+    log "$SHA has no ontology/profile/profile.yaml; building with ontomark's default profile"
+fi
+run_step "ontomark build" "$WORK/build.err" "$ONTOMARK" --repo "$WORK/src" "${PROFILE_ARGS[@]}" build \
     --vault all \
     --out "$WORK/out" \
     --publish-out "$WORK/publish" \

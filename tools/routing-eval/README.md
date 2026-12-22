@@ -13,6 +13,6 @@ a choice task with its regression tests:
 - exact two-sided McNemar on the paired judge/ranker outcomes (`gain`).
 
 `UPSTREAM-README.md` is the crate's own README. Data it consumes and the reports it
-wrote live in `uplift-results/routing/`. The live rig stays in agentbox because it is
-wired to that repository's skills tree; if the two diverge, the agentbox crate is the
-implementation and this snapshot is the record of what the paper's numbers came from.
+wrote live in `uplift-results/routing/`. The live rig stayed in
+Agentbox, which is retired. This directory is a source snapshot, not built here: the record
+of what the paper's numbers came from.

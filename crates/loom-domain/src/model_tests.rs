@@ -86,6 +86,7 @@ fn scaffold_empty_shape() {
         class_count: None,
         content_digest: None,
         page_count: None,
+        ontology_digest: None,
         vocabulary_version: None,
         stale_after: None,
     };
@@ -143,6 +144,7 @@ fn generation_equality_is_identity() {
         class_count: count,
         content_digest: None,
         page_count: None,
+        ontology_digest: None,
         vocabulary_version: None,
         stale_after: None,
     };

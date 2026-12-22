@@ -1,5 +1,7 @@
 # Loom model engine — llama.cpp llama-server, CUDA build for the host's 2x Quadro RTX 6000
-# (Turing sm_75 — CMAKE_CUDA_ARCHITECTURES=75, NOT 89/Ada). Serves Qwen3.8-27B on :8085.
+# (Turing sm_75 — CMAKE_CUDA_ARCHITECTURES=75, NOT 89/Ada). Serves on :8085 whichever
+# model the selected deploy/compose.model-*.yml names (the default profile,
+# compose.model-vision.yml, is Hemmingway-1.5, a Qwen3.8-27B finetune).
 #
 # Current pin: llama.cpp v1.0.0 (2026-11-13), including Ripple/ricursive support.
 # Rollback image: loom-model:b11982. CUDA architecture remains Turing sm_75.

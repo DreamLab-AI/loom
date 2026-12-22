@@ -68,27 +68,94 @@
 #![allow(clippy::must_use_candidate)]
 #![allow(clippy::doc_markdown)]
 
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use oxigraph::io::RdfFormat;
-use oxigraph::model::Term;
+use oxigraph::io::{RdfFormat, RdfParser};
+use oxigraph::model::vocab::rdf;
+use oxigraph::model::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use oxigraph::sparql::{CancellationToken, QueryEvaluationError, QueryResults, SparqlEvaluator};
 use oxigraph::store::Store;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use tokio::sync::{oneshot, Semaphore};
 use tokio::time::Instant;
 
-use loom_domain::{GraphStatus, GraphStore, Iri, LabelHit, LoomError, SparqlResult};
+use loom_domain::{
+    GraphStatus, GraphStore, Iri, LabelHit, LoomError, RejectedStatement, SparqlResult,
+};
 
 pub mod shape;
 
 /// The DDD BC24 I11 published-ontology allowlist. NEVER a glob.
 const ALLOWLIST: [&str; 2] = ["ontology.ttl", "ontology-inferred.ttl"];
+
+/// The most statements (citation annotations on [`DROPPABLE_OBJECT_PREDICATES`],
+/// and the statements of axiom annotations dropped with them) a bundle may lose
+/// to invalid terms before the whole graph is refused instead: a handful of bad
+/// values is a page to fix, more is a broken producer, and a gutted graph must
+/// not be served as the corpus. A statement not on the allowlist refuses the
+/// graph whatever this allows; the rule is on [`OxigraphStore::load`].
+pub const MAX_REJECTED_STATEMENTS: usize = 64;
+/// How many rejected statements are named in the status (the count is exact).
+const REJECTED_SAMPLES: usize = 8;
+/// Statements inserted per store transaction while loading.
+const LOAD_CHUNK: usize = 50_000;
+
+/// `owl:annotatedTarget`, the one `owl:` predicate whose statement may be left
+/// out, and only as part of an axiom annotation dropped as a unit.
+const OWL_ANNOTATED_TARGET: &str = "http://www.w3.org/2002/07/owl#annotatedTarget";
+/// `owl:annotatedProperty`, naming the property an axiom annotation qualifies.
+const OWL_ANNOTATED_PROPERTY: &str = "http://www.w3.org/2002/07/owl#annotatedProperty";
+/// `owl:annotatedSource`, naming the subject an axiom annotation qualifies.
+const OWL_ANNOTATED_SOURCE: &str = "http://www.w3.org/2002/07/owl#annotatedSource";
+/// `owl:Axiom`, the class of an axiom annotation node.
+const OWL_AXIOM: &str = "http://www.w3.org/2002/07/owl#Axiom";
+
+/// The ONLY predicates whose statement may be left out when its object is an
+/// invalid IRI (or a literal with an invalid language tag). Every other
+/// statement with an invalid term, in any position, refuses the whole graph:
+/// the rule is an allowlist, so a predicate nobody has thought about fails
+/// closed instead of being dropped silently.
+///
+/// Each entry is justified by the real data. Classifying the bundle that
+/// ontomark 0.16.0 builds from visionGraph (the version production uses; 504,199
+/// triples) found exactly one statement the lenient parser reads with an invalid
+/// term: a `dcterms:source` object, a URL with an unencoded `[`. A build of the
+/// next ontomark release has none.
+///
+/// - `dcterms:source` (`dc:source` in the Turtle prefixes): a citation URL on a
+///   class. A bad one costs the class one citation, not its structure, status,
+///   hierarchy or visibility. It is the only predicate the real data needs.
+///
+/// Not listed, deliberately: `skos:broader`, `vc:isPartOf`, `vc:hasPart` and the
+/// other edges (leaving one out removes a hierarchy or part-of edge, 4,074,
+/// 3,684 and 22,709 of them in the real data), `prov:wasDerivedFrom`,
+/// `prov:wasRevisionOf` and the status predicates (a missing deprecation trail
+/// serves a class as live), and `rdfs:seeAlso`, `vc:sourceLocator`,
+/// `vc:sourceRel` and `vc:sourceAt`: none of them has an invalid IRI object in
+/// the real data, and the three `vc:source*` predicates carry literals. If a
+/// producer starts to emit one with an IRI object, the graph is refused and the
+/// list is the place to argue for it.
+pub const DROPPABLE_OBJECT_PREDICATES: [&str; 1] = ["http://purl.org/dc/terms/source"];
+
+/// The predicates of the citation detail an axiom annotation on a listed
+/// predicate carries (`vc:sourceLocator`, `vc:sourceRel`, `vc:sourceAt`: where
+/// in the source, and in what relation). They are literals, so they never need
+/// to be on [`DROPPABLE_OBJECT_PREDICATES`]; they are listed only so that an
+/// axiom annotation of a bad `dcterms:source` URL may be left out as a unit
+/// (see [`axiom_closure`]) and an annotation that also carries anything else
+/// (a supersession reason, a status) is not.
+const CITATION_DETAIL_PREDICATES: [&str; 3] = [
+    "https://narrativegoldmine.com/ns/v1#sourceLocator",
+    "https://narrativegoldmine.com/ns/v1#sourceRel",
+    "https://narrativegoldmine.com/ns/v1#sourceAt",
+];
 
 /// `LOOM_SPARQL_LIMIT` default — the LIMIT injected on an un-LIMITed SELECT.
 const DEFAULT_LIMIT: usize = 10_000;
@@ -179,6 +246,20 @@ fn forbidden_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r"(?i)\b(INSERT|DELETE|LOAD|CLEAR|DROP|CREATE|COPY|MOVE|ADD|SERVICE)\b").unwrap()
+    })
+}
+
+/// Whether masked query text holds a write or `SERVICE` keyword used as a
+/// keyword. A word spelt like one is a name, not an operation, when it is a
+/// variable (`?add`, `$drop`), a prefix label (`add:`), or the local part of
+/// a prefixed name (`c:Service`): the character before it is `?`, `$` or
+/// `:`, or the one after it is `:`. The `regex` crate has no look-around, so
+/// those neighbours are checked here.
+fn has_forbidden_keyword(code: &str) -> bool {
+    forbidden_re().find_iter(code).any(|m| {
+        let before = code[..m.start()].chars().next_back();
+        let after = code[m.end()..].chars().next();
+        !matches!(before, Some('?' | '$' | ':')) && after != Some(':')
     })
 }
 
@@ -369,7 +450,7 @@ pub fn validate(query: &str) -> Result<(), LoomError> {
             "the query nests brackets {depth} deep; at most {MAX_NESTING} are served"
         )));
     }
-    if forbidden_re().is_match(query) {
+    if has_forbidden_keyword(query) {
         return Err(LoomError::BadQuery(
             "forbidden keyword (write/SERVICE) — the Loom store is read-only".to_owned(),
         ));
@@ -444,11 +525,484 @@ fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+/// The `owl:versionIRI` of the `owl:Ontology` the store holds: the identity
+/// the build gives the served ontology (`<ontology>/sha256-12-<hex>`, whose
+/// tail is the generation's `ontology_digest`, VisionClaw ADR-2128). Only a
+/// subject typed `owl:Ontology` counts, and only a named-node object. When
+/// several headers name different version IRIs the store has no single
+/// identity and the answer is `None`.
+fn ontology_version_iri(store: &Store) -> Option<String> {
+    use oxigraph::model::{NamedNodeRef, NamedOrBlankNodeRef, TermRef};
+    let version = NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#versionIRI");
+    let rdf_type = NamedNodeRef::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let ontology = NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#Ontology");
+    let mut found = std::collections::BTreeSet::new();
+    for quad in store
+        .quads_for_pattern(None, Some(version), None, None)
+        .flatten()
+    {
+        let TermRef::NamedNode(object) = quad.object.as_ref() else {
+            continue;
+        };
+        let subject: NamedOrBlankNodeRef<'_> = quad.subject.as_ref();
+        let typed = store
+            .quads_for_pattern(Some(subject), Some(rdf_type), Some(ontology.into()), None)
+            .next()
+            .is_some();
+        if typed {
+            found.insert(object.as_str().to_owned());
+        }
+    }
+    if found.len() == 1 {
+        found.pop_first()
+    } else {
+        None
+    }
+}
+
+/// Statements left out of the graph because a term in them is invalid.
+#[derive(Debug, Default)]
+struct Rejections {
+    count: usize,
+    /// The first [`REJECTED_SAMPLES`], each naming file, subject, predicate
+    /// and the reason.
+    samples: Vec<String>,
+    /// Every one, in full. Bounded: more than [`MAX_REJECTED_STATEMENTS`]
+    /// refuses the graph, and the store is then dropped with this list.
+    all: Vec<RejectedStatement>,
+}
+
+impl Rejections {
+    fn push(&mut self, statement: RejectedStatement) {
+        self.count += 1;
+        if self.samples.len() < REJECTED_SAMPLES {
+            self.samples.push(format!(
+                "{}: {} {}: {}",
+                statement.file, statement.subject, statement.predicate, statement.reason
+            ));
+        }
+        self.all.push(statement);
+    }
+}
+
+/// Names for the blank nodes of one file, `_:b0`, `_:b1`, ... by first
+/// appearance in parse order. The parser's own labels differ from load to
+/// load; parse order does not.
+struct BlankLabels(HashMap<BlankNode, String>);
+
+impl BlankLabels {
+    fn of(quads: &[Quad]) -> Self {
+        let mut labels = HashMap::new();
+        let mut name = |b: &BlankNode| {
+            let next = labels.len();
+            labels
+                .entry(b.clone())
+                .or_insert_with(|| format!("_:b{next}"));
+        };
+        for quad in quads {
+            if let NamedOrBlankNode::BlankNode(b) = &quad.subject {
+                name(b);
+            }
+            if let Term::BlankNode(b) = &quad.object {
+                name(b);
+            }
+        }
+        Self(labels)
+    }
+
+    fn subject(&self, s: &NamedOrBlankNode) -> String {
+        match s {
+            NamedOrBlankNode::BlankNode(b) => self.0[b].clone(),
+            NamedOrBlankNode::NamedNode(n) => n.to_string(),
+        }
+    }
+
+    fn object(&self, o: &Term) -> String {
+        match o {
+            Term::BlankNode(b) => self.0[b].clone(),
+            other => other.to_string(),
+        }
+    }
+
+    /// The statement as one canonical N-Triples line.
+    fn line(&self, quad: &Quad) -> String {
+        format!(
+            "{} {} {} .",
+            self.subject(&quad.subject),
+            quad.predicate,
+            self.object(&quad.object)
+        )
+    }
+}
+
+/// Which term of a statement is the invalid one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Position {
+    Subject,
+    Predicate,
+    Object,
+    /// The datatype IRI of a typed literal.
+    Datatype,
+}
+
+/// What the loader does with a statement carrying an invalid term.
+#[derive(Debug)]
+enum Treatment {
+    /// Leave the statement out and count it.
+    Drop,
+    /// Leave out the whole axiom annotation this blank node heads, as a unit
+    /// (checked by [`axiom_closure`]).
+    AxiomClosure(BlankNode),
+}
+
+/// Parse one published Turtle file into `store`.
+///
+/// The parser runs leniently, so that a term a strict parser refuses does not
+/// abort the file; every term is then checked strictly here. Syntax errors
+/// still fail the file. The whole file is read before anything is inserted,
+/// because whether a statement may be left out depends on the other statements
+/// about the same blank node.
+///
+/// A statement with an invalid term is either on the drop allowlist and recorded
+/// in `rejected` instead of inserted, or refuses the file; see
+/// [`OxigraphStore::load`] for the rule and [`treatment`] for its code.
+fn load_turtle(
+    store: &Store,
+    file: &str,
+    reader: impl Read,
+    rejected: &mut Rejections,
+    digest: &mut Sha256,
+) -> Result<(), String> {
+    let mut quads: Vec<Quad> = Vec::new();
+    let mut flagged: Vec<(usize, Position, String)> = Vec::new();
+    for quad in RdfParser::from_format(RdfFormat::Turtle)
+        .lenient()
+        .for_reader(reader)
+    {
+        let quad = quad.map_err(|e| format!("{file}: {e}"))?;
+        if let Some((position, why)) = invalid_term(&quad) {
+            flagged.push((quads.len(), position, why));
+        }
+        quads.push(quad);
+    }
+
+    let mut dropped: BTreeMap<usize, String> = BTreeMap::new();
+    let mut closures: HashMap<BlankNode, String> = HashMap::new();
+    for (index, position, why) in &flagged {
+        let quad = &quads[*index];
+        match treatment(quad, *position) {
+            Err(reason) => return Err(refusal(file, quad, why, &reason)),
+            Ok(Treatment::Drop) => {
+                dropped.insert(*index, why.clone());
+            }
+            Ok(Treatment::AxiomClosure(node)) => {
+                dropped.insert(*index, why.clone());
+                closures.insert(node, why.clone());
+            }
+        }
+    }
+    if !closures.is_empty() {
+        for (node, indices) in axiom_closure(&quads, &closures).map_err(|(index, reason)| {
+            refusal(
+                file,
+                &quads[index],
+                &closures_why(&closures, &quads[index]),
+                &reason,
+            )
+        })? {
+            let why = format!(
+                "left out with its axiom annotation, whose owl:annotatedTarget is invalid: {}",
+                closures[&node]
+            );
+            for index in indices {
+                dropped.entry(index).or_insert_with(|| why.clone());
+            }
+        }
+    }
+
+    let labels = BlankLabels::of(&quads);
+    digest.update(format!("# {file}\n"));
+    let mut chunk = Vec::with_capacity(LOAD_CHUNK);
+    for (index, quad) in quads.into_iter().enumerate() {
+        if let Some(reason) = dropped.get(&index) {
+            rejected.push(RejectedStatement {
+                file: file.to_owned(),
+                subject: labels.subject(&quad.subject),
+                predicate: quad.predicate.to_string(),
+                object: labels.object(&quad.object),
+                reason: reason.clone(),
+            });
+            continue;
+        }
+        digest.update(labels.line(&quad));
+        digest.update(b"\n");
+        chunk.push(quad);
+        if chunk.len() == LOAD_CHUNK {
+            store
+                .extend(chunk.drain(..))
+                .map_err(|e| format!("{file}: {e}"))?;
+        }
+    }
+    store.extend(chunk).map_err(|e| format!("{file}: {e}"))
+}
+
+/// The refusal text for a statement that may not be left out.
+fn refusal(file: &str, quad: &Quad, why: &str, because: &str) -> String {
+    format!(
+        "{file}: refusing the whole graph over statement {} {} {}: {why}; it may not be left \
+         out because {because}",
+        quad.subject, quad.predicate, quad.object
+    )
+}
+
+/// The invalid-term explanation to quote when the closure of `quad`'s subject
+/// is refused (the closure's own statement names it; a statement of the
+/// closure that is not the invalid one quotes the invalid one).
+fn closures_why(closures: &HashMap<BlankNode, String>, quad: &Quad) -> String {
+    match &quad.subject {
+        NamedOrBlankNode::BlankNode(b) => closures.get(b).cloned().unwrap_or_default(),
+        NamedOrBlankNode::NamedNode(_) => String::new(),
+    }
+}
+
+/// Decide what to do with a statement that has an invalid term, or why it must
+/// refuse the graph (the `Err` text completes "it may not be left out because
+/// ...").
+///
+/// The rule is an allowlist. A statement is left out only when its invalid term
+/// is its OBJECT (an invalid IRI, or an invalid language tag on a literal), its
+/// subject is a named node, and its predicate is one of
+/// [`DROPPABLE_OBJECT_PREDICATES`]. The one other statement that may be left
+/// out is the `owl:annotatedTarget` of an axiom annotation, and only together
+/// with its whole closure ([`axiom_closure`]). Everything else refuses the
+/// graph: an invalid subject, predicate or datatype, a blank-node subject, and
+/// every predicate not on the list, whatever its namespace.
+fn treatment(quad: &Quad, position: Position) -> Result<Treatment, String> {
+    match position {
+        Position::Subject => {
+            return Err(
+                "its subject is the invalid term, so leaving the statement out would \
+                        remove a fact about that node (a class declaration, say)"
+                    .to_owned(),
+            )
+        }
+        Position::Predicate => return Err("its predicate is the invalid term".to_owned()),
+        Position::Datatype => {
+            return Err(
+                "its literal's datatype IRI is the invalid term, and no predicate may lose \
+                        a typed value to it"
+                    .to_owned(),
+            )
+        }
+        Position::Object => {}
+    }
+    let predicate = quad.predicate.as_str();
+    if let (NamedOrBlankNode::BlankNode(node), true, Term::NamedNode(_)) = (
+        &quad.subject,
+        predicate == OWL_ANNOTATED_TARGET,
+        &quad.object,
+    ) {
+        return Ok(Treatment::AxiomClosure(node.clone()));
+    }
+    if matches!(quad.subject, NamedOrBlankNode::BlankNode(_)) {
+        return Err(
+            "its subject is a blank node, so leaving the statement out would damage the \
+                    structure it belongs to (a restriction, a list or an axiom)"
+                .to_owned(),
+        );
+    }
+    if DROPPABLE_OBJECT_PREDICATES.contains(&predicate) {
+        return Ok(Treatment::Drop);
+    }
+    Err(format!(
+        "its predicate <{predicate}> is not one of the citation annotations whose bad values \
+         may be left out (DROPPABLE_OBJECT_PREDICATES); leaving it out could remove a \
+         hierarchy, part-of, status, label or other edge the graph is meant to carry"
+    ))
+}
+
+/// What a scan of the file learned about one axiom-annotation blank node.
+#[derive(Default)]
+struct AxiomNode {
+    /// Indices of every statement whose subject is the node.
+    statements: Vec<usize>,
+    /// Whether one of its types is `owl:Axiom`, and another type, if any.
+    is_axiom: bool,
+    other_type: Option<String>,
+    /// How many `owl:annotatedTarget` values there are.
+    targets: usize,
+    /// The `owl:annotatedProperty` values: `Some(iri)` for a named node.
+    properties: Vec<Option<String>>,
+    /// How many `owl:annotatedSource` values are named nodes, and how many
+    /// there are in all.
+    named_sources: usize,
+    sources: usize,
+    /// Whether some statement uses the node as its object.
+    referred_to: bool,
+    /// A statement of its own that is not citation detail, if any.
+    foreign: Option<String>,
+}
+
+/// For each blank node in `heads`, the indices of its statements, if it is an
+/// axiom annotation that may be left out as a unit; otherwise the index of its
+/// `owl:annotatedTarget` statement and why the graph must be refused.
+///
+/// A closure is a unit only when the node is an `owl:Axiom` and has no other
+/// type, with exactly one `owl:annotatedProperty` that is a named IRI on
+/// [`DROPPABLE_OBJECT_PREDICATES`], exactly one named `owl:annotatedSource` and
+/// exactly one `owl:annotatedTarget`, nothing else refers to it, and every other statement of its own is citation
+/// detail ([`CITATION_DETAIL_PREDICATES`]). The rest of the annotation (a
+/// locator, a relation) goes with the target, so a part of an annotation is
+/// never served alone.
+///
+/// A second type refuses the graph rather than going with the annotation: it
+/// says the node is something else as well, and dropping it would drop a
+/// statement about that. So does a second target: a good value beside the bad one
+/// would go with it.
+fn axiom_closure(
+    quads: &[Quad],
+    heads: &HashMap<BlankNode, String>,
+) -> Result<HashMap<BlankNode, Vec<usize>>, (usize, String)> {
+    let mut nodes: HashMap<BlankNode, AxiomNode> = heads
+        .keys()
+        .map(|b| (b.clone(), AxiomNode::default()))
+        .collect();
+    for (index, quad) in quads.iter().enumerate() {
+        if let Term::BlankNode(b) = &quad.object {
+            if let Some(node) = nodes.get_mut(b) {
+                node.referred_to = true;
+            }
+        }
+        let NamedOrBlankNode::BlankNode(subject) = &quad.subject else {
+            continue;
+        };
+        let Some(node) = nodes.get_mut(subject) else {
+            continue;
+        };
+        node.statements.push(index);
+        let predicate = quad.predicate.as_str();
+        if predicate == rdf::TYPE.as_str() {
+            match &quad.object {
+                Term::NamedNode(n) if n.as_str() == OWL_AXIOM => node.is_axiom = true,
+                other => node.other_type = Some(other.to_string()),
+            }
+        } else if predicate == OWL_ANNOTATED_PROPERTY {
+            node.properties.push(match &quad.object {
+                Term::NamedNode(n) => Some(n.as_str().to_owned()),
+                _ => None,
+            });
+        } else if predicate == OWL_ANNOTATED_SOURCE {
+            node.sources += 1;
+            if matches!(quad.object, Term::NamedNode(_)) {
+                node.named_sources += 1;
+            }
+        } else if predicate == OWL_ANNOTATED_TARGET {
+            node.targets += 1;
+        } else if !CITATION_DETAIL_PREDICATES.contains(&predicate) {
+            node.foreign = Some(predicate.to_owned());
+        }
+    }
+    let mut out = HashMap::new();
+    for (blank, node) in nodes {
+        let target = *node
+            .statements
+            .iter()
+            .find(|i| quads[**i].predicate.as_str() == OWL_ANNOTATED_TARGET)
+            .unwrap_or(&node.statements[0]);
+        let refuse = |reason: &str| (target, reason.to_owned());
+        if !node.is_axiom {
+            return Err(refuse("its blank node is not typed owl:Axiom"));
+        }
+        if let Some(other) = node.other_type {
+            return Err(refuse(&format!(
+                "its blank node is also typed {other}, so it is more than an axiom annotation"
+            )));
+        }
+        let [Some(property)] = node.properties.as_slice() else {
+            return Err(refuse(
+                "its axiom annotation does not have exactly one named owl:annotatedProperty",
+            ));
+        };
+        if !DROPPABLE_OBJECT_PREDICATES.contains(&property.as_str()) {
+            return Err(refuse(&format!(
+                "the axiom annotation qualifies <{property}>, which is not one of the citation \
+                 annotations whose bad values may be left out"
+            )));
+        }
+        if node.sources != 1 || node.named_sources != 1 {
+            return Err(refuse(
+                "its axiom annotation does not have exactly one named owl:annotatedSource",
+            ));
+        }
+        if node.targets != 1 {
+            return Err(refuse(
+                "its axiom annotation does not have exactly one owl:annotatedTarget",
+            ));
+        }
+        if node.referred_to {
+            return Err(refuse(
+                "the axiom annotation node is referred to by another statement",
+            ));
+        }
+        if let Some(foreign) = node.foreign {
+            return Err(refuse(&format!(
+                "the axiom annotation carries <{foreign}>, which is not citation detail"
+            )));
+        }
+        out.insert(blank, node.statements);
+    }
+    Ok(out)
+}
+
+/// The first invalid term of a statement the lenient parser produced, and its
+/// position: an IRI that does not parse as an absolute IRI, or a
+/// language-tagged literal whose tag is not well formed. `None` when every
+/// term is valid.
+fn invalid_term(quad: &Quad) -> Option<(Position, String)> {
+    let iri = |n: &NamedNode| {
+        NamedNode::new(n.as_str())
+            .err()
+            .map(|e| format!("invalid IRI <{}>: {e}", n.as_str()))
+    };
+    if let NamedOrBlankNode::NamedNode(n) = &quad.subject {
+        if let Some(why) = iri(n) {
+            return Some((Position::Subject, why));
+        }
+    }
+    if let Some(why) = iri(&quad.predicate) {
+        return Some((Position::Predicate, why));
+    }
+    let why = match &quad.object {
+        Term::NamedNode(n) => iri(n),
+        Term::Literal(l) => match l.language() {
+            Some(tag) => Literal::new_language_tagged_literal(l.value(), tag)
+                .err()
+                .map(|e| format!("invalid language tag @{tag}: {e}")),
+            None if l.datatype() == rdf::LANG_STRING => {
+                Some("an rdf:langString literal without a language tag".to_owned())
+            }
+            None => {
+                return iri(&l.datatype().into_owned())
+                    .map(|why| (Position::Datatype, format!("{why} (datatype)")));
+            }
+        },
+        Term::BlankNode(_) => None,
+    };
+    why.map(|w| (Position::Object, w))
+}
+
 /// In-process read-truth store loaded from the mirrored generation.
 pub struct OxigraphStore {
     store: Option<Store>,
     loaded_files: Vec<String>,
     triples: usize,
+    /// The ontology header's `owl:versionIRI`, read once at load.
+    version_iri: Option<String>,
+    /// Statements left out for an invalid term, and the first few named.
+    rejected: Rejections,
+    /// `sha256:<hex>` over the statements loaded (see
+    /// [`GraphStatus::served_graph_digest`]).
+    served_graph_digest: Option<String>,
     error: Option<String>,
     limits: QueryLimits,
     /// Slots for caller-written SPARQL.
@@ -462,6 +1016,45 @@ impl OxigraphStore {
     /// in-memory store. Never returns `Result`, never panics: an absent dir,
     /// absent files, or a parse failure all yield an unavailable-but-honest
     /// store (`status().available == false`, reason in `status().error`).
+    ///
+    /// A term a strict parser refuses (an IRI that is not absolute, a malformed
+    /// language tag) does not by itself refuse the graph, but the rule for what
+    /// may be left out is an ALLOWLIST: everything not named refuses it. Each
+    /// statement with an invalid term is classified:
+    ///
+    /// - LEFT OUT, and counted: the invalid term is the OBJECT (an invalid IRI
+    ///   such as an unencoded `[` in a `dc:source` URL, or an invalid language
+    ///   tag on a literal), the subject is a named node, and the predicate is
+    ///   one of [`DROPPABLE_OBJECT_PREDICATES`], the citation annotations whose
+    ///   loss costs a citation and nothing else. Today that is `dcterms:source`
+    ///   alone; the constant's documentation says why, from the real bundle.
+    /// - AXIOM ANNOTATION CLOSURE, left out as a UNIT (every statement with that
+    ///   node as subject, each counted), never in part: an `owl:Axiom` blank
+    ///   node whose `owl:annotatedTarget` is the invalid IRI, only when its
+    ///   `owl:annotatedProperty` is one of [`DROPPABLE_OBJECT_PREDICATES`], it
+    ///   has exactly one named `owl:annotatedSource`, nothing refers to the
+    ///   node, and every other statement of its own is citation detail
+    ///   (`vc:sourceLocator`, `vc:sourceRel`, `vc:sourceAt`); otherwise the
+    ///   graph is refused.
+    /// - EVERYTHING ELSE REFUSES THE WHOLE GRAPH (`status().available` is false
+    ///   and `status().error` names the statement and why), whatever
+    ///   [`MAX_REJECTED_STATEMENTS`] allows: an invalid SUBJECT (leaving it out
+    ///   removes a fact about that node, such as a class declaration), PREDICATE
+    ///   or DATATYPE IRI (`"1"^^<urn:bad[1]>`, on any predicate); a blank-node
+    ///   subject (a restriction filler, a list cell or an axiom part); and an
+    ///   invalid object of any predicate not on the list, whatever its
+    ///   namespace: `rdf:`, `rdfs:` and `owl:` terms, `skos:broader`,
+    ///   `vc:isPartOf`, `vc:hasPart`, `prov:wasDerivedFrom`, the deprecation,
+    ///   status, supersession and visibility predicates, and a predicate in a
+    ///   namespace nobody has met. Leaving any of these out would serve a class
+    ///   missing from SPARQL while other indexes list it, a hierarchy edge or a
+    ///   restriction filler gone, or a deprecated class presented as live.
+    ///
+    /// Nothing is rewritten, so every served statement is byte for byte the
+    /// producer's, but the graph is then a subset of the published bundle:
+    /// see [`OxigraphStore::status`] for the count and the first samples. A
+    /// Turtle syntax error still refuses the graph, as does losing more than
+    /// [`MAX_REJECTED_STATEMENTS`] statements.
     ///
     /// Limits are read once from the environment ([`QueryLimits::from_env`]).
     pub fn load(data_dir: impl AsRef<Path>) -> Self {
@@ -477,6 +1070,8 @@ impl OxigraphStore {
             Err(e) => return Self::failed(format!("store init failed: {e}"), limits),
         };
         let mut loaded = Vec::new();
+        let mut rejected = Rejections::default();
+        let mut digest = Sha256::new();
         for name in ALLOWLIST {
             let path = dir.join(name);
             if !path.exists() {
@@ -486,10 +1081,27 @@ impl OxigraphStore {
                 Ok(f) => f,
                 Err(e) => return Self::failed(format!("graph load failed: {e}"), limits),
             };
-            if let Err(e) = store.load_from_reader(RdfFormat::Turtle, BufReader::new(file)) {
+            if let Err(e) = load_turtle(
+                &store,
+                name,
+                BufReader::new(file),
+                &mut rejected,
+                &mut digest,
+            ) {
                 return Self::failed(format!("graph load failed: {e}"), limits);
             }
             loaded.push((*name).to_owned());
+        }
+        if rejected.count > MAX_REJECTED_STATEMENTS {
+            return Self::failed(
+                format!(
+                    "graph load failed: {} invalid statements, more than the {MAX_REJECTED_STATEMENTS} \
+                     a bundle may lose; the first: {}",
+                    rejected.count,
+                    rejected.samples.first().map_or("", String::as_str)
+                ),
+                limits,
+            );
         }
         if loaded.is_empty() {
             // Divergence from Python (which reports available=true for an empty
@@ -504,10 +1116,14 @@ impl OxigraphStore {
             );
         }
         let triples = store.len().unwrap_or(0);
+        let version_iri = ontology_version_iri(&store);
         Self {
             store: Some(store),
             loaded_files: loaded,
             triples,
+            version_iri,
+            rejected,
+            served_graph_digest: Some(format!("sha256:{:x}", digest.finalize())),
             error: None,
             limits,
             slots: Arc::new(Semaphore::new(limits.max_concurrent.max(1))),
@@ -515,11 +1131,19 @@ impl OxigraphStore {
         }
     }
 
+    /// Every statement left out for an invalid term, in file order.
+    pub fn rejected_statements(&self) -> &[RejectedStatement] {
+        &self.rejected.all
+    }
+
     fn failed(error: String, limits: QueryLimits) -> Self {
         Self {
             store: None,
             loaded_files: Vec::new(),
             triples: 0,
+            version_iri: None,
+            rejected: Rejections::default(),
+            served_graph_digest: None,
             error: Some(error),
             limits,
             slots: Arc::new(Semaphore::new(limits.max_concurrent.max(1))),
@@ -733,6 +1357,11 @@ impl GraphStore for OxigraphStore {
             triples: self.triples,
             loaded_files: self.loaded_files.clone(),
             error: self.error.clone(),
+            version_iri: self.version_iri.clone(),
+            rejected_statements: self.rejected.count,
+            rejected: self.rejected.samples.clone(),
+            partial: self.rejected.count > 0,
+            served_graph_digest: self.served_graph_digest.clone(),
         }
     }
 }
@@ -761,15 +1390,47 @@ mod tests {
             .load_from_reader(RdfFormat::Turtle, ttl.as_bytes())
             .unwrap();
         let triples = store.len().unwrap();
+        let version_iri = ontology_version_iri(&store);
         OxigraphStore {
             store: Some(store),
             loaded_files: vec!["inline.ttl".to_owned()],
             triples,
+            version_iri,
+            rejected: Rejections::default(),
+            served_graph_digest: None,
             error: None,
             limits,
             slots: Arc::new(Semaphore::new(limits.max_concurrent.max(1))),
             search_slots: Arc::new(Semaphore::new(limits.max_concurrent.max(1))),
         }
+    }
+
+    #[test]
+    fn status_reports_the_ontology_headers_version_iri() {
+        let ttl = "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                   <https://example.org/ontology> a owl:Ontology ;\n\
+                   owl:versionIRI <https://example.org/ontology/sha256-12-abc> .\n\
+                   <https://example.org/ontology/inferred> a owl:Ontology .\n\
+                   <urn:ex:not-a-header> owl:versionIRI <urn:ex:ignored> .\n";
+        let store = store_from_turtle(ttl, 10, 10);
+        assert_eq!(
+            store.status().version_iri.as_deref(),
+            Some("https://example.org/ontology/sha256-12-abc")
+        );
+    }
+
+    #[test]
+    fn two_headers_with_different_version_iris_name_no_single_identity() {
+        let ttl = "@prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+                   <urn:ex:a> a owl:Ontology ; owl:versionIRI <urn:ex:a1> .\n\
+                   <urn:ex:b> a owl:Ontology ; owl:versionIRI <urn:ex:b1> .\n";
+        assert_eq!(store_from_turtle(ttl, 10, 10).status().version_iri, None);
+        assert_eq!(
+            store_from_turtle("<urn:ex:s> <urn:ex:p> <urn:ex:o> .", 10, 10)
+                .status()
+                .version_iri,
+            None
+        );
     }
 
     const FORBIDDEN_VERBS: [&str; 10] = [
@@ -807,6 +1468,37 @@ mod tests {
         ];
         for q in ok {
             assert!(validate(q).is_ok(), "should pass: {q}");
+        }
+    }
+
+    #[test]
+    fn variables_and_prefixed_names_spelt_like_update_keywords_pass() {
+        // LOOM-SPARQL-DENYLIST-OVERREFUSES: a variable, a prefix label or a
+        // prefixed name's local part is a name, not an operation.
+        let ok = [
+            "SELECT ?add WHERE { ?add ?p ?o }",
+            "SELECT $drop WHERE { $drop ?p ?o }",
+            "PREFIX c: <urn:c#> SELECT ?s WHERE { ?s a c:Service }",
+            "PREFIX add: <urn:a#> SELECT ?s WHERE { ?s add:p ?o }",
+            "PREFIX ex: <urn:e#> SELECT ?s WHERE { ?s ex:load ?o ; ex:Copy ?c }",
+            "SELECT (COUNT(?move) AS ?create) WHERE { ?s ?p ?move }",
+        ];
+        for q in ok {
+            assert!(validate(q).is_ok(), "should pass: {q}");
+        }
+    }
+
+    #[test]
+    fn keywords_beside_names_are_still_refused() {
+        let refused = [
+            "SELECT * WHERE { SERVICE <http://x/sparql> { ?s ?p ?o } }",
+            "SELECT * WHERE { ?s ?p ?o . SERVICE ?x { ?a ?b ?c } }",
+            "PREFIX ex: <urn:e#> INSERT DATA { ex:a ex:b ex:c }",
+            "DROP GRAPH <urn:g>",
+            "SELECT ?s WHERE { ?s ?p ?o } ;CLEAR ALL",
+        ];
+        for q in refused {
+            assert!(validate(q).is_err(), "should be refused: {q}");
         }
     }
 
@@ -1285,5 +1977,561 @@ mod tests {
             },
         );
         assert_eq!(store.slots.available_permits(), 1);
+    }
+
+    // --- one bad statement is rejected, not the whole graph -----------------
+
+    /// The shape ontomark 0.16.0 writes for such a page: a class
+    /// whose `dc:source` URL carries an unencoded `[`, which no strict parser
+    /// accepts as an IRI.
+    const BAD_SOURCE: &str = "https://papers.example.org/list?author[0]=17";
+
+    fn bundle_dir(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, body) in files {
+            std::fs::write(dir.path().join(name), body).unwrap();
+        }
+        dir
+    }
+
+    fn class_with_source(n: usize, source: &str) -> String {
+        format!(
+            "<https://example.org/c{n}> a <http://www.w3.org/2002/07/owl#Class> ;\n\
+             <http://www.w3.org/2000/01/rdf-schema#label> \"Class {n}\"@en ;\n\
+             <http://purl.org/dc/terms/source> <{source}> .\n"
+        )
+    }
+
+    #[tokio::test]
+    async fn one_invalid_iri_rejects_its_statement_and_keeps_the_graph() {
+        let ttl = format!(
+            "{}{}",
+            class_with_source(1, BAD_SOURCE),
+            class_with_source(2, "https://example.org/fine")
+        );
+        let dir = bundle_dir(&[("ontology.ttl", &ttl), ("ontology-inferred.ttl", "")]);
+        let store = OxigraphStore::load_with_limits(dir.path(), QueryLimits::default());
+        let status = store.status();
+        assert!(
+            status.available,
+            "the graph was refused: {:?}",
+            status.error
+        );
+        // Six statements written, the one carrying the bad IRI left out: the
+        // rest of its subject's statements (type, label) are kept.
+        assert_eq!(status.triples, 5);
+        assert_eq!(status.rejected_statements, 1);
+        assert_eq!(status.rejected.len(), 1);
+        let why = &status.rejected[0];
+        assert!(why.contains("ontology.ttl"), "{why}");
+        assert!(why.contains("https://example.org/c1"), "{why}");
+        assert!(why.contains(BAD_SOURCE), "{why}");
+        let hits = store.search_labels("class 1", 10).await.unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "the class whose source was bad is still served"
+        );
+    }
+
+    #[test]
+    fn an_invalid_language_tag_rejects_its_statement() {
+        let ttl = "<https://example.org/c> <http://purl.org/dc/terms/source> \"x\"@abcdefghij .\n\
+                   <https://example.org/c> <http://purl.org/dc/terms/source> \"y\"@en .\n";
+        let dir = bundle_dir(&[("ontology.ttl", ttl)]);
+        let status = OxigraphStore::load_with_limits(dir.path(), QueryLimits::default()).status();
+        assert!(status.available, "{:?}", status.error);
+        assert_eq!((status.triples, status.rejected_statements), (1, 1));
+    }
+
+    #[test]
+    fn a_valid_graph_rejects_nothing() {
+        let dir = bundle_dir(&[(
+            "ontology.ttl",
+            &class_with_source(1, "https://example.org/a%5B0%5D"),
+        )]);
+        let status = OxigraphStore::load_with_limits(dir.path(), QueryLimits::default()).status();
+        assert!(status.available);
+        assert_eq!((status.triples, status.rejected_statements), (3, 0));
+        assert_eq!(status.rejected, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_syntax_error_still_refuses_the_graph() {
+        let ttl = format!(
+            "{}<https://example.org/c2> <urn:p> ",
+            class_with_source(1, "https://example.org/a")
+        );
+        let dir = bundle_dir(&[("ontology.ttl", &ttl)]);
+        let status = OxigraphStore::load_with_limits(dir.path(), QueryLimits::default()).status();
+        assert!(!status.available);
+        let err = status.error.unwrap();
+        assert!(
+            err.contains("graph load failed") && err.contains("ontology.ttl"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn more_bad_statements_than_the_cap_refuse_the_graph() {
+        let ttl: String = (0..=MAX_REJECTED_STATEMENTS)
+            .map(|n| class_with_source(n, BAD_SOURCE))
+            .collect();
+        let dir = bundle_dir(&[("ontology.ttl", &ttl)]);
+        let status = OxigraphStore::load_with_limits(dir.path(), QueryLimits::default()).status();
+        assert!(
+            !status.available,
+            "a mostly-invalid bundle must not be served"
+        );
+        let err = status.error.unwrap();
+        assert!(err.contains("invalid statements"), "{err}");
+        assert!(
+            err.contains(BAD_SOURCE),
+            "the first rejection is named: {err}"
+        );
+    }
+
+    // --- only listed citation annotations are dropped; the rest refuses ------
+
+    const PREFIXES: &str = "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n\
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+        @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+        @prefix dc: <http://purl.org/dc/terms/> .\n\
+        @prefix vc: <https://narrativegoldmine.com/ns/v1#> .\n\
+        @prefix : <https://narrativegoldmine.com/class/> .\n";
+
+    const BAD_CLASS: &str = "https://narrativegoldmine.com/class/bad[1]";
+
+    fn load_prefixed(body: &str) -> loom_domain::GraphStatus {
+        let ttl = format!("{PREFIXES}{body}");
+        let dir = bundle_dir(&[("ontology.ttl", &ttl)]);
+        OxigraphStore::load_with_limits(dir.path(), QueryLimits::default()).status()
+    }
+
+    fn assert_refused(status: &loom_domain::GraphStatus, needles: &[&str]) {
+        assert!(
+            !status.available,
+            "a statement not on the drop list with an invalid term must refuse the graph; \
+             served {} triples, left out {:?}",
+            status.triples, status.rejected
+        );
+        let err = status.error.as_deref().unwrap_or_default();
+        assert!(err.contains("refusing the whole graph"), "{err}");
+        for n in needles {
+            assert!(err.contains(n), "{err} lacks {n}");
+        }
+    }
+
+    #[test]
+    fn a_restriction_whose_filler_is_invalid_refuses_the_graph() {
+        // The weakened axiom: without the filler, `:needs` would still be
+        // served as a subclass of a restriction that restricts nothing.
+        let status = load_prefixed(&format!(
+            ":needs a owl:Class ; rdfs:subClassOf _:r1 .\n\
+             _:r1 a owl:Restriction ; owl:onProperty vc:requires ;\n\
+               owl:someValuesFrom <{BAD_CLASS}> .\n"
+        ));
+        assert_refused(&status, &["someValuesFrom", BAD_CLASS]);
+    }
+
+    #[test]
+    fn a_class_declaration_with_an_invalid_subject_refuses_the_graph() {
+        let status = load_prefixed(&format!(
+            "<{BAD_CLASS}> a owl:Class ; rdfs:label \"Bad\"@en .\n\
+             :fine a owl:Class .\n"
+        ));
+        assert_refused(&status, &[BAD_CLASS, "subject"]);
+    }
+
+    #[test]
+    fn an_edge_into_a_class_whose_own_iri_is_invalid_still_refuses_the_graph() {
+        // `vc:requires <bad>` alone refuses the graph (it is not on the drop
+        // list), and the bad IRI is also a class's own IRI, whose declaration
+        // (invalid subject) is refused; the edge is never served on its own.
+        let status = load_prefixed(&format!(
+            ":needs a owl:Class ; vc:requires <{BAD_CLASS}> .\n\
+             <{BAD_CLASS}> a owl:Class .\n"
+        ));
+        assert_refused(&status, &[BAD_CLASS]);
+    }
+
+    #[test]
+    fn an_invalid_predicate_refuses_the_graph() {
+        let status = load_prefixed(":a a owl:Class ; <https://example.org/p[1]> \"x\" .\n");
+        assert_refused(&status, &["predicate"]);
+    }
+
+    #[test]
+    fn a_structural_predicate_refuses_the_graph_for_each_namespace() {
+        for predicate in ["rdf:type", "rdfs:subClassOf", "owl:equivalentClass"] {
+            let status = load_prefixed(&format!(":a {predicate} <{BAD_CLASS}> .\n"));
+            assert_refused(&status, &[predicate_iri(predicate)]);
+        }
+    }
+
+    fn predicate_iri(curie: &str) -> &'static str {
+        match curie {
+            "rdf:type" => "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            "rdfs:subClassOf" => "http://www.w3.org/2000/01/rdf-schema#subClassOf",
+            _ => "http://www.w3.org/2002/07/owl#equivalentClass",
+        }
+    }
+
+    #[test]
+    fn a_label_with_an_invalid_language_tag_refuses_the_graph() {
+        // rdfs:label is structural: a class left without its label is damaged.
+        let status = load_prefixed(":a a owl:Class ; rdfs:label \"x\"@abcdefghij .\n");
+        assert_refused(&status, &["abcdefghij"]);
+    }
+
+    #[test]
+    fn a_blank_node_subject_with_an_invalid_object_refuses_the_graph() {
+        let status = load_prefixed(&format!(
+            ":a a owl:Class .\n_:n dc:source <{BAD_SOURCE}> .\n"
+        ));
+        assert_refused(&status, &["blank node"]);
+    }
+
+    #[test]
+    fn a_statement_that_would_lose_a_marker_refuses_the_graph() {
+        // The deprecation, status, supersession and visibility predicates the
+        // old denylist named: unlisted now, so each still refuses.
+        for marker in [
+            "https://narrativegoldmine.com/ns/v1#hasMaturity",
+            "https://narrativegoldmine.com/ns/v1#validFrom",
+            "https://narrativegoldmine.com/ns/v1#validUntil",
+            "https://narrativegoldmine.com/ns/v1#supersessionReason",
+            "https://narrativegoldmine.com/ns/v1#slug",
+            "https://narrativegoldmine.com/ns/v1#visibility",
+            "https://narrativegoldmine.com/ns/v1#status",
+            "https://narrativegoldmine.com/ns/v1#public",
+            "https://narrativegoldmine.com/ns/v1#private",
+            "http://purl.org/dc/terms/isReplacedBy",
+            "http://www.w3.org/ns/prov#wasRevisionOf",
+            "http://www.w3.org/2002/07/owl#deprecated",
+        ] {
+            let status = load_prefixed(&format!(":a a owl:Class ; <{marker}> <{BAD_SOURCE}> .\n"));
+            assert_refused(&status, &[marker]);
+        }
+        // A marker whose literal carries a bad language tag is refused too.
+        let status =
+            load_prefixed(":a a owl:Class ; vc:supersessionReason \"gone\"@abcdefghij .\n");
+        assert_refused(&status, &["supersessionReason"]);
+    }
+
+    #[test]
+    fn a_listed_annotation_with_an_invalid_language_tag_is_left_out() {
+        let status = load_prefixed(
+            ":a a owl:Class ; dc:source \"x\"@abcdefghij ;\n\
+               dc:source \"y\"@en .\n",
+        );
+        assert!(status.available, "{:?}", status.error);
+        assert_eq!((status.triples, status.rejected_statements), (2, 1));
+    }
+
+    #[test]
+    fn a_bad_source_on_a_valid_class_is_served_with_one_statement_dropped() {
+        let status = load_prefixed(&format!(
+            ":a a owl:Class ; rdfs:label \"A\"@en ; dc:source <{BAD_SOURCE}> .\n"
+        ));
+        assert!(status.available, "{:?}", status.error);
+        assert_eq!((status.triples, status.rejected_statements), (2, 1));
+    }
+
+    #[test]
+    fn an_axiom_annotation_of_a_dropped_source_is_dropped_as_a_unit() {
+        // ontomark's shape: dc:source on the class, and an owl:Axiom carrying
+        // the source's locator, whose annotatedTarget is the same bad URL.
+        let status = load_prefixed(&format!(
+            ":a a owl:Class ; rdfs:label \"A\"@en ; dc:source <{BAD_SOURCE}> .\n\
+             _:r2 a owl:Axiom ; owl:annotatedProperty dc:source ;\n\
+               owl:annotatedSource :a ; owl:annotatedTarget <{BAD_SOURCE}> ;\n\
+               vc:sourceLocator \"p. 4\" ; vc:sourceRel \"reference\" .\n"
+        ));
+        assert!(status.available, "{:?}", status.error);
+        // Kept: the type and label. Left out: dc:source and the axiom's six.
+        assert_eq!((status.triples, status.rejected_statements), (2, 7));
+    }
+
+    #[test]
+    fn an_axiom_annotation_of_a_structural_property_refuses_the_graph() {
+        let status = load_prefixed(&format!(
+            ":a a owl:Class .\n\
+             _:r2 a owl:Axiom ; owl:annotatedProperty rdfs:subClassOf ;\n\
+               owl:annotatedSource :a ; owl:annotatedTarget <{BAD_CLASS}> .\n"
+        ));
+        assert_refused(&status, &["annotatedTarget", "rdf-schema#subClassOf"]);
+    }
+
+    #[test]
+    fn an_axiom_annotation_of_a_marker_refuses_the_graph() {
+        let status = load_prefixed(&format!(
+            ":a a owl:Class .\n\
+             _:r2 a owl:Axiom ; owl:annotatedProperty dc:isReplacedBy ;\n\
+               owl:annotatedSource :a ; owl:annotatedTarget <{BAD_CLASS}> .\n"
+        ));
+        assert_refused(&status, &["annotatedTarget", "isReplacedBy"]);
+    }
+
+    #[test]
+    fn an_axiom_annotation_that_something_refers_to_refuses_the_graph() {
+        let status = load_prefixed(&format!(
+            ":a a owl:Class ; vc:requires _:r2 .\n\
+             _:r2 a owl:Axiom ; owl:annotatedProperty dc:source ;\n\
+               owl:annotatedSource :a ; owl:annotatedTarget <{BAD_SOURCE}> .\n"
+        ));
+        assert_refused(&status, &["referred to"]);
+    }
+
+    /// An annotation of a bad `dc:source` with one part of it replaced.
+    fn annotation(types: &str, property: &str, source: &str, target: &str) -> GraphStatus {
+        load_prefixed(&format!(
+            ":a a owl:Class .\n\
+             _:r2 {types} {property} {source} {target} vc:sourceLocator \"p. 4\" .\n"
+        ))
+    }
+
+    #[test]
+    fn an_annotation_is_left_out_only_when_it_is_nothing_but_one_axiom_annotation() {
+        // Each row breaks one condition of the rule and nothing else.
+        let types = "a owl:Axiom ;";
+        let property = "owl:annotatedProperty dc:source ;";
+        let source = "owl:annotatedSource :a ;";
+        let target = format!("owl:annotatedTarget <{BAD_SOURCE}> ;");
+        let whole = annotation(types, property, source, &target);
+        assert!(whole.available, "{:?}", whole.error);
+        assert_eq!((whole.triples, whole.rejected_statements), (1, 5));
+
+        let untyped = annotation("", property, source, &target);
+        assert_refused(&untyped, &["not typed owl:Axiom"]);
+        let other_type = annotation("a owl:Annotation ;", property, source, &target);
+        assert_refused(&other_type, &["not typed owl:Axiom"]);
+        // A second type says the node is something else as well.
+        let second_type = annotation("a owl:Axiom, owl:Class ;", property, source, &target);
+        assert_refused(&second_type, &["typed", "owl#Class"]);
+
+        for two_or_none in ["", "owl:annotatedProperty dc:source, dc:references ;"] {
+            let status = annotation(types, two_or_none, source, &target);
+            assert_refused(&status, &["exactly one named owl:annotatedProperty"]);
+        }
+        for two_or_none in [
+            "",
+            "owl:annotatedSource :a, :b ;",
+            "owl:annotatedSource \"a\" ;",
+        ] {
+            let status = annotation(types, property, two_or_none, &target);
+            assert_refused(&status, &["exactly one named owl:annotatedSource"]);
+        }
+        let two_targets = annotation(
+            types,
+            property,
+            source,
+            &format!("owl:annotatedTarget <{BAD_SOURCE}>, <https://example.org/good> ;"),
+        );
+        assert_refused(&two_targets, &["exactly one owl:annotatedTarget"]);
+    }
+
+    // --- the drop rule is an allowlist: everything else refuses the graph ----
+
+    #[test]
+    fn a_bad_object_of_a_hierarchy_or_status_predicate_refuses_the_graph() {
+        // Each of these was dropped silently under the old namespace denylist
+        // and served `partial`.
+        for predicate in [
+            "<http://www.w3.org/2004/02/skos/core#broader>",
+            "<https://narrativegoldmine.com/ns/v1#isPartOf>",
+            "<https://narrativegoldmine.com/ns/v1#hasPart>",
+            "<http://www.w3.org/ns/prov#wasDerivedFrom>",
+            "<https://narrativegoldmine.com/ns/v1#supersededBy>",
+            "<https://example.org/unknown-ns#cites>",
+        ] {
+            let status = load_prefixed(&format!(
+                ":a a owl:Class .\n:a {predicate} <{BAD_CLASS}> .\n"
+            ));
+            assert_refused(&status, &[BAD_CLASS, predicate.trim_matches(['<', '>'])]);
+        }
+    }
+
+    #[test]
+    fn an_invalid_datatype_iri_refuses_the_graph_whatever_the_predicate() {
+        let bad = "urn:bad[1]";
+        for predicate in [
+            "rdfs:label",
+            "dc:source",
+            "<https://example.org/unknown-ns#cites>",
+        ] {
+            let status = load_prefixed(&format!(":a a owl:Class ; {predicate} \"1\"^^<{bad}> .\n"));
+            assert_refused(&status, &[bad, "datatype"]);
+        }
+    }
+
+    #[test]
+    fn a_bad_object_of_each_listed_predicate_is_still_left_out_and_recorded() {
+        for predicate in DROPPABLE_OBJECT_PREDICATES {
+            let store = load_store(&format!(
+                ":a a owl:Class ; rdfs:label \"A\"@en ; <{predicate}> <{BAD_SOURCE}> .\n"
+            ));
+            let status = store.status();
+            assert!(status.available, "{predicate}: {:?}", status.error);
+            assert_eq!(
+                (status.triples, status.rejected_statements, status.partial),
+                (2, 1, true),
+                "{predicate}"
+            );
+            let all = store.rejected_statements();
+            assert_eq!(all.len(), 1, "{predicate}");
+            assert_eq!(all[0].predicate, format!("<{predicate}>"));
+            assert_eq!(all[0].object, format!("<{BAD_SOURCE}>"));
+        }
+    }
+
+    #[test]
+    fn an_invalid_language_tag_is_left_out_only_on_a_listed_predicate() {
+        let listed = load_prefixed(":a a owl:Class ; dc:source \"x\"@abcdefghij .\n");
+        assert!(listed.available, "{:?}", listed.error);
+        assert_eq!((listed.triples, listed.rejected_statements), (1, 1));
+        let unlisted = load_prefixed(
+            ":a a owl:Class ; <http://www.w3.org/2004/02/skos/core#prefLabel> \"x\"@abcdefghij .\n",
+        );
+        assert_refused(&unlisted, &["abcdefghij"]);
+    }
+
+    #[test]
+    fn an_axiom_annotation_is_left_out_only_if_every_part_of_it_is_citation_detail() {
+        // The same shape that is dropped as a unit for a listed property and
+        // citation detail, refused when it qualifies an unlisted property or
+        // carries a statement that is not citation detail.
+        let axiom = |property: &str, extra: &str| {
+            load_prefixed(&format!(
+                ":a a owl:Class .\n\
+                 _:r2 a owl:Axiom ; owl:annotatedProperty {property} ;\n\
+                   owl:annotatedSource :a ; owl:annotatedTarget <{BAD_SOURCE}> {extra}.\n"
+            ))
+        };
+        let ok = axiom(
+            "dc:source",
+            "; vc:sourceLocator \"p. 4\" ; vc:sourceRel \"x\" ",
+        );
+        assert!(ok.available, "{:?}", ok.error);
+        assert_eq!((ok.triples, ok.rejected_statements), (1, 6));
+        assert_refused(
+            &axiom("<http://www.w3.org/2004/02/skos/core#broader>", ""),
+            &["annotatedTarget"],
+        );
+        assert_refused(
+            &axiom("dc:source", "; vc:supersededBy :b "),
+            &["annotatedTarget"],
+        );
+    }
+
+    // --- the served graph's digest and the full list of what was left out ----
+
+    fn load_store(body: &str) -> OxigraphStore {
+        let ttl = format!("{PREFIXES}{body}");
+        let dir = bundle_dir(&[("ontology.ttl", &ttl)]);
+        OxigraphStore::load_with_limits(dir.path(), QueryLimits::default())
+    }
+
+    const WITH_RESTRICTION: &str =
+        ":needs a owl:Class ; rdfs:subClassOf _:r1 ; dc:source <https://example.org/a%5B0%5D> .\n\
+         _:r1 a owl:Restriction ; owl:onProperty vc:requires ; owl:someValuesFrom :other .\n\
+         :other a owl:Class .\n";
+
+    #[test]
+    fn the_served_digest_is_stable_across_loads_of_the_same_bytes() {
+        // The restriction is a blank node, whose label the parser makes up
+        // afresh on each load; the digest must not depend on it.
+        let first = load_store(WITH_RESTRICTION).status().served_graph_digest;
+        let second = load_store(WITH_RESTRICTION).status().served_graph_digest;
+        let digest = first.clone().expect("a loaded graph has a digest");
+        assert!(
+            digest.starts_with("sha256:") && digest.len() == "sha256:".len() + 64,
+            "{digest}"
+        );
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn the_served_digest_differs_when_a_statement_is_left_out() {
+        let kept = load_store(&format!(
+            "{WITH_RESTRICTION}:a a owl:Class ; dc:source <https://example.org/a%5B1%5D> .\n"
+        ))
+        .status();
+        let left_out = load_store(&format!(
+            "{WITH_RESTRICTION}:a a owl:Class ; dc:source <https://example.org/a[1]> .\n"
+        ))
+        .status();
+        assert_eq!(kept.rejected_statements, 0);
+        assert_eq!(left_out.rejected_statements, 1);
+        assert_ne!(kept.served_graph_digest, left_out.served_graph_digest);
+        // What is served is what the digest covers: the same bundle without the
+        // bad statement has the digest of the bundle with it left out.
+        let without = load_store(&format!("{WITH_RESTRICTION}:a a owl:Class .\n")).status();
+        assert_eq!(left_out.served_graph_digest, without.served_graph_digest);
+    }
+
+    #[test]
+    fn an_unavailable_graph_has_no_digest_and_is_not_partial() {
+        let status = load_prefixed(&format!(":a <{BAD_CLASS}> \"x\" .\n"));
+        assert!(!status.available);
+        assert_eq!(status.served_graph_digest, None);
+        assert!(!status.partial);
+    }
+
+    #[test]
+    fn a_clean_graph_is_not_partial() {
+        let status = load_store(WITH_RESTRICTION).status();
+        assert!(!status.partial);
+        assert_eq!(status.rejected_statements, 0);
+    }
+
+    #[test]
+    fn every_left_out_statement_is_kept_in_full_and_the_graph_is_partial() {
+        use std::fmt::Write as _;
+        let mut body = String::new();
+        for n in 0..12 {
+            writeln!(body, ":a dc:source <https://example.org/bad[{n}]> .").unwrap();
+        }
+        let store = load_store(&format!(":a a owl:Class .\n{body}"));
+        let status = store.status();
+        assert!(status.available, "{:?}", status.error);
+        assert_eq!(status.rejected_statements, 12);
+        assert!(status.partial);
+        assert_eq!(
+            status.rejected.len(),
+            REJECTED_SAMPLES,
+            "samples stay brief"
+        );
+        let all = store.rejected_statements();
+        assert_eq!(all.len(), 12);
+        for (n, r) in all.iter().enumerate() {
+            assert_eq!(r.file, "ontology.ttl");
+            assert_eq!(r.subject, "<https://narrativegoldmine.com/class/a>");
+            assert_eq!(r.predicate, "<http://purl.org/dc/terms/source>");
+            assert_eq!(r.object, format!("<https://example.org/bad[{n}]>"));
+            assert!(r.reason.contains("invalid IRI"), "{r:?}");
+        }
+    }
+
+    #[test]
+    fn a_dropped_axiom_annotation_is_recorded_with_stable_blank_node_names() {
+        let store = load_store(&format!(
+            ":a a owl:Class ; dc:source <{BAD_SOURCE}> .\n\
+             _:r2 a owl:Axiom ; owl:annotatedProperty dc:source ;\n\
+               owl:annotatedSource :a ; owl:annotatedTarget <{BAD_SOURCE}> .\n"
+        ));
+        let all = store.rejected_statements();
+        // dc:source, plus the annotation's type, property, source and target.
+        assert_eq!(all.len(), 5, "{all:?}");
+        let annotation: Vec<_> = all.iter().filter(|r| r.subject.starts_with("_:")).collect();
+        assert_eq!(annotation.len(), 4, "{all:?}");
+        assert!(annotation.iter().all(|r| r.subject == "_:b0"), "{all:?}");
+        // The target names its own invalid IRI; the other three say they went
+        // with the annotation.
+        let with = annotation
+            .iter()
+            .filter(|r| r.reason.contains("axiom annotation"))
+            .count();
+        assert_eq!(with, 3, "{all:?}");
     }
 }

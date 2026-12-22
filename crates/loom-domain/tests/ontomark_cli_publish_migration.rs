@@ -135,6 +135,74 @@ fn lm09_ontomark_release_is_pinned_by_tag_and_digest() {
     }
 }
 
+/// The first ontomark release that reads a vocabulary 3 corpus (ontomark
+/// ADR-OM-014, 0.10.0). visionGraph declares `version = 3` in `vault.toml`
+/// since 25 November 2026, so an older fallback pin cannot build the corpus
+/// the nightly promotes.
+const VOCABULARY_3_MIN_ONTOMARK: (u64, u64, u64) = (0, 10, 0);
+
+/// `major.minor.patch` of a version or `v`-tag; any pre-release part dropped.
+fn semver_core(v: &str) -> (u64, u64, u64) {
+    let core = v
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("");
+    let parts: Vec<u64> = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+    assert_eq!(parts.len(), 3, "not a `major.minor.patch` version: {v:?}");
+    (parts[0], parts[1], parts[2])
+}
+
+/// The `version` requirement of a `[workspace.dependencies]` entry, `=` or `^`
+/// stripped.
+fn workspace_dep_version(name: &str) -> String {
+    let root: toml::Table = support::read("Cargo.toml")
+        .parse()
+        .expect("workspace Cargo.toml parses");
+    let dep = &root["workspace"]["dependencies"][name];
+    dep.as_str()
+        .or_else(|| dep.get("version").and_then(toml::Value::as_str))
+        .unwrap_or_else(|| panic!("[workspace.dependencies] {name} has no version"))
+        .trim_start_matches(['=', '^'])
+        .to_owned()
+}
+
+#[test]
+fn lm09_fallback_ontomark_reads_vocabulary_3() {
+    let tag = pin("ONTOMARK_RELEASE_TAG");
+    assert!(
+        semver_core(&tag) >= VOCABULARY_3_MIN_ONTOMARK,
+        "D4: deploy/ontomark-release.env pins ontomark {tag}, which cannot read a vocabulary 3 corpus; \
+         the nightly uses this pin whenever the corpus names none, and always under LOOM_ONTOMARK_PIN=local \
+         (needs v{}.{}.{} or later)",
+        VOCABULARY_3_MIN_ONTOMARK.0,
+        VOCABULARY_3_MIN_ONTOMARK.1,
+        VOCABULARY_3_MIN_ONTOMARK.2
+    );
+}
+
+#[test]
+fn lm04_typed_contracts_come_from_the_pinned_cli_release() {
+    // ontomark releases its CLI and `ontomark-compile` together under one
+    // version (tag v0.16.0 ships ontomark-compile 0.16.0). The Loom reads the
+    // bundle the pinned CLI writes with the types of `ontomark-compile`, so the
+    // two pins must name the same release line or the reader drifts from the
+    // writer without a test noticing.
+    let tag = pin("ONTOMARK_RELEASE_TAG");
+    let lib = workspace_dep_version("ontomark-compile");
+    let (cli, typed) = (semver_core(&tag), semver_core(&lib));
+    assert_eq!(
+        (cli.0, cli.1),
+        (typed.0, typed.1),
+        "LM-04: ontomark-compile {lib} (Cargo.toml) and the ontomark CLI {tag} \
+         (deploy/ontomark-release.env) must be the same release line"
+    );
+    assert!(
+        typed >= VOCABULARY_3_MIN_ONTOMARK,
+        "LM-04: ontomark-compile {lib} predates vocabulary 3"
+    );
+}
+
 /// Commands of the runbook's fenced `bash` blocks: comment lines dropped,
 /// backslash continuations joined.
 fn runbook_commands() -> Vec<String> {

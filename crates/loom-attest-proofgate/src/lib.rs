@@ -1,5 +1,8 @@
-//! loom-attest-proofgate — the `AttestationLedger` adapter (build/CI-time only,
-//! never on the serving hot path).
+//! loom-attest-proofgate — the `AttestationLedger` adapter. Build and CI jobs
+//! write to it, and so does the running façade: `POST /loom/attest` appends
+//! governance decisions and `GET /loom/attest/verify` checks the chain
+//! (`loom-facade` `routes/attest.rs`, ADR-141). It is not on the retrieval or
+//! chat hot path.
 //!
 //! # What ships
 //!

@@ -36,7 +36,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use loom_domain::{GenerationStore, GraphStore, LexicalIndex};
+use loom_domain::{GenerationStore, GraphStore, LexicalIndex, RejectedStatement};
 use loom_graph_oxigraph::OxigraphStore;
 use loom_scaffold::LexicalRetriever;
 use serde_json::{json, Value};
@@ -91,6 +91,33 @@ pub struct PromotionRecord {
     /// The bundle directory it was installed from; a rollback re-promotes the
     /// previous line's `bundle` with `allow_rollback`.
     pub bundle: String,
+    /// How many statements of the bundle's Turtle the graph store leaves out
+    /// because a term in them is invalid (allowlisted citation statements only;
+    /// any other refuses the bundle). One bad value costs its statement,
+    /// not the promotion, but the generation then serves a subset of what its
+    /// digests name. Exact; absent from the log line when nothing was left out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejected_count: usize,
+    /// EVERY statement left out, in full (file, subject, predicate, object,
+    /// reason). Bounded by the graph store's `MAX_REJECTED_STATEMENTS`, which
+    /// is also the point at which the bundle is refused, so
+    /// `rejected_statements.len() == rejected_count` always. Absent from the
+    /// log line when nothing was left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_statements: Vec<RejectedStatement>,
+    /// The digest of the graph the store serves from this bundle
+    /// (`GraphStatus::served_graph_digest`): over the statements actually
+    /// loaded, with the left-out ones excluded. Not the bundle's
+    /// `content_digest` and not the producer's `ontology_digest`, which name
+    /// the whole bundle; see that field's documentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_graph_digest: Option<String>,
+}
+
+// serde passes the field by reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// What a successful [`promote`] did.
@@ -220,6 +247,9 @@ pub fn promote(opts: &PromoteOptions) -> Result<PromoteOutcome, PromoteError> {
         previous_generation,
         content_digest: candidate.content_digest,
         bundle: opts.bundle.display().to_string(),
+        rejected_count: candidate.graph.rejected_count,
+        rejected_statements: candidate.graph.rejected_statements,
+        served_graph_digest: candidate.graph.served_graph_digest,
     };
     append_log(&opts.log, &record).map_err(|e| PromoteError::Log(e.to_string()))?;
     Ok(PromoteOutcome::Promoted(Box::new(record)))
@@ -271,6 +301,8 @@ struct Candidate {
     content_digest: String,
     built_by: Option<Value>,
     marker: Value,
+    /// What [`parse_check`] found the graph store would serve.
+    graph: GraphCheck,
 }
 
 impl Candidate {
@@ -312,13 +344,14 @@ impl Candidate {
                 )));
             }
         }
-        parse_check(bundle)?;
+        let graph = parse_check(bundle)?;
         Ok(Self {
             id: verified.generation,
             commit,
             content_digest: verified.content_digest,
             built_by: marker.get("built_by").cloned(),
             marker,
+            graph,
         })
     }
 
@@ -370,7 +403,14 @@ impl Installed {
 /// The checks that the files are the formats the service loads them as. The
 /// semantic artefact is not opened: redb mutates a database on open, and its
 /// sidecar was already checked against the generation, model and dimensions.
-fn parse_check(bundle: &Path) -> Result<(), PromoteError> {
+///
+/// The Turtle is checked by loading it exactly as the service will. A
+/// statement with an invalid term is left out by that load, not a reason to
+/// refuse the bundle (one bad value on one page would otherwise stall every
+/// promotion); it is returned in full, so the log names every one. A syntax
+/// error, an unlisted statement with an invalid term, or more invalid
+/// statements than the store's cap, still refuses.
+fn parse_check(bundle: &Path) -> Result<GraphCheck, PromoteError> {
     let scaffold = fs::read_to_string(bundle.join("scaffold-index.json"))
         .map_err(|e| refuse(format!("scaffold-index.json: {e}")))?;
     let retriever = LexicalRetriever::from_json_str(&scaffold)
@@ -382,7 +422,8 @@ fn parse_check(bundle: &Path) -> Result<(), PromoteError> {
         .map_err(|e| refuse(format!("prose-index.json: {e}")))?;
     serde_json::from_slice::<Value>(&prose)
         .map_err(|e| refuse(format!("prose-index.json does not parse: {e}")))?;
-    let status = OxigraphStore::load(bundle).status();
+    let store = OxigraphStore::load(bundle);
+    let status = store.status();
     if !status.available || status.loaded_files.len() < 2 {
         return Err(refuse(format!(
             "the Turtle files do not load: {}",
@@ -391,7 +432,19 @@ fn parse_check(bundle: &Path) -> Result<(), PromoteError> {
             })
         )));
     }
-    Ok(())
+    Ok(GraphCheck {
+        rejected_count: status.rejected_statements,
+        rejected_statements: store.rejected_statements().to_vec(),
+        served_graph_digest: status.served_graph_digest,
+    })
+}
+
+/// What loading a bundle's Turtle as the service will showed: how many
+/// statements were left out and which, and the digest of what is served.
+struct GraphCheck {
+    rejected_count: usize,
+    rejected_statements: Vec<RejectedStatement>,
+    served_graph_digest: Option<String>,
 }
 
 fn git_output(repo: &Path, args: &[&str]) -> Option<String> {

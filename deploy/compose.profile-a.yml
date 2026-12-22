@@ -29,7 +29,7 @@ services:
       # ALL OFF here: with none of these set the node behaves exactly as before.
       # Read that document before enabling any of them; in particular the
       # generation reloader does not send a token yet (loom-client does), and
-      # Agentbox must send the token and the signed event first.
+      # nothing yet sends the signed event for a forum decision, with a token.
       #
       # Caller tokens: every route except GET /health then needs
       # `Authorization: Bearer <token>`. The file holds `<name> <scope> <sha256>`
@@ -42,8 +42,13 @@ services:
       #
       # Signed attestations: POST /loom/attest then needs the human's signed
       # kind-31403 event from one of these 64-hex Nostr public keys (hex, not
-      # npub). Keep it the same set as Agentbox's AGENTBOX_FORUM_GOVERNANCE_SIGNERS.
+      # npub). Keep it the same set as the forum's governance signers (under the
+      # retired Agentbox, AGENTBOX_FORUM_GOVERNANCE_SIGNERS; Stratum has no such setting).
       # LOOM_ATTEST_SIGNERS: "<64-hex pubkey>,<64-hex pubkey>"
+      # With signers on, an unsigned `expired` outcome is refused unless this
+      # names the token-file callers that may record one (caller tokens must be
+      # on too, or every unsigned expiry is still refused).
+      # LOOM_ATTEST_EXPIRY_CALLERS: "<caller name>"
       #
       # Listen address (default 0.0.0.0). 127.0.0.1 would also cut off the LAN
       # DNAT to :8084 that this profile relies on, so leave it unset here.

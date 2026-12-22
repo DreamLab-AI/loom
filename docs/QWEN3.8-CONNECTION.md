@@ -86,8 +86,9 @@ SWE-bench Pro 61.7 vs 51.2, OSWorld 84.3 vs 65.9, GPQA 89.2 vs 83.5, IFBench 79.
 > **Rollback:** in `deploy/compose.model-vision.yml` set
 > `MAIN_GGUF=/models/qwen3.8-27B-heretic/RVN-Q8_0.gguf`,
 > `CHAT_TEMPLATE_FILE=/models/qwen3.8-27B-heretic/chat-template.jinja`,
-> `ALIAS=qwen3.8-27b-heretic-q8_0`, `SPEC=off`, then recreate the `model` service. Those weights
-> remain on disk.
+> `ALIAS=qwen3.8-27b-heretic-q8_0`, `SPEC=off`, then recreate the `model` service.
+> **Correction (2026-12-21):** those weights were deleted from the host on 2026-12-05, so this
+> rollback needs them downloaded again first.
 
 > **Addendum (2026-08-18): the deployed variant is now Heretic abliterated Qwen3.8-27B Q8_0.**
 > The `loom-model` container serves
@@ -113,7 +114,7 @@ SWE-bench Pro 61.7 vs 51.2, OSWorld 84.3 vs 65.9, GPQA 89.2 vs 83.5, IFBench 79.
   unsloth **`UD-Q8_K_XL`** (31.5 GB, Unsloth Dynamic v3, maximal for 48 GB with full context)
   retained as rollback. Vision: `mmproj-BF16`.
 - **Backend:** llama.cpp `llama-server` (release b11982, commit `8a199ad3`, CUDA sm_75; image `loom-model:b11982`, rollback `loom-model:local` = `cc83d7b4`) in the
-  `loom-model` container (`~/githubs/loom/docker-compose.yml`).
+  `loom-model` container (`deploy/compose.model-vision.yml`).
 - **Hardware:** 2× Quadro RTX 6000 (Turing, 24 GB each), layer-split.
 - **Capabilities:** text + **vision** (images/video frames), **tool calling**,
   **reasoning with per-request effort control**, **262 K native context** (no YaRN),
@@ -201,8 +202,10 @@ request `xhigh` explicitly for hard tasks). Chain-of-thought arrives in
 
 ## 4. Operational notes
 
-- **Runs in docker:** `cd ~/githubs/loom && docker compose up -d` starts both `loom-model`
-  (engine, :8085) and `loom` (façade, :8084). Logs: `docker logs -f loom-model`.
+- **Runs in docker:** the model and the façade are separate compose projects:
+  `deploy/compose.model-vision.yml` (engine, :8085) and `deploy/compose.profile-a.yml` (façade,
+  :8084). Bring each up with `docker compose -f <file> up -d`; `deploy/model-swap.sh` selects
+  model profiles. Logs: `docker logs -f loom-model`.
 - **Verified at cutover (2026-08-14):** chat ✓, tool calling ✓, vision ✓ ("Red" on a red
   test image), `reasoning_effort` low/medium/xhigh ✓, `enable_thinking:false` ✓, MTP
   drafting active (~4 tok/draft) ✓, façade grounding against the new backend ✓ (683 tok

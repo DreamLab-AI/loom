@@ -5,7 +5,7 @@ date: 2026-10-11
 decision_status: proposed
 implementation_status: partial
 activation_status: inactive
-supersedes: []
+supersedes: [ADR-140, ADR-141]
 superseded_by: []
 verified_commit:
 verified_paths: []
@@ -58,3 +58,22 @@ Served: `visionGraph@45976a8c7ca4305dd38bf66c7c6128732f6de4d7` on the HP façade
 Root cause of the preceding staleness (served 23 Sep `ae913f93a` while the site was current): the installed user unit still invoked the deleted Python `scripts/reload-published-generation.py` after the Rust port, so every 5-minute tick failed with `INVALIDARGUMENT`. Fixed by installing `deploy/loom-generation-reload.{service,timer}` from this repo. Host binaries are static musl builds; glibc binaries built in the agentbox do not exec on the HP. The `scope` field added to the generation marker (Ontomark ADR-OM-005, C3) needs no change here: the reader is field-by-field and ignores unknown keys.
 
 Previous data retained at `data.prev-ae913f93a` on the host for rollback.
+
+## Note — 2026-12-20: shared contracts now tested from both sides
+
+Decision status unchanged by this note.
+
+- **Pins.** The workspace takes `ontomark-compile 0.16.0` and `ontomark-parse 0.1.5`, and the publishing CLI pin is `v0.16.0`, the first release that reads the vocabulary 3 corpus. The `al` alias key is pinned against bytes that release wrote.
+- **Fixture.** The Loom vendors ontomark's adversarial fixture bundle by the sha256 of its manifest and serves it through the real router (`crates/loom-facade/tests/ontomark_adversarial_bundle.rs`); ADR-141's note of the same date gives what it found.
+- **The producer side.** ontomark now carries `crates/ontomark-consumer-contract`, which uses exactly the six `ontomark-compile` and `ontomark-parse` types this repository imports, read at `7350f79` and at this branch, so a breaking change fails in ontomark before a release reaches here.
+
+Still open for this record's adoption: the bump to the ontomark release that carries the percent-encoding and locator fixes, which un-ignores two tests, and the first clean served promotion of an `ontomark build` bundle.
+
+## Owner ruling (2026-12-20)
+
+By the owner's ruling recorded in ADR-140 and ADR-141 on this date, this record supersedes the parts of those two records that were not built (their section mappings say which). The built parts stay accepted there. This record's own decision status is not ruled and stays `proposed`: the supersession hands the remaining scope to a proposal, which still needs adopting.
+
+## Note — 2026-12-21: the producer gap is reported, not just recorded (independent review)
+
+No header field changed. The independent review of 21 December found that the vendored adversarial fixture is an early copy, from before ontomark's fail-closed visibility ruling, and that `no_read_path_exports_a_private_name` is ignored because the Loom pins ontomark 0.16.0, which publishes a source locator naming a private page; so production serves that text, and nothing outside a test file says so. The pin is not bumped (there is no release). Instead `GET /health` reports `producer` (the pinned CLI release and `ontomark-compile` version, the vendored fixture's manifest digest, and `private_name_conformance_active: false` with a `warning`), the service warns at start-up (`crates/loom-facade/src/producer.rs`), and `tests/ontomark_adversarial_bundle.rs` `health_reports_the_pinned_producer_and_whether_the_private_name_test_runs` holds those values to the test's `#[ignore]` and the workspace pin. The re-vendoring checklist for the next ontomark release, with the new fixture digest on ontomark's branch (`d3771558…cf8f`, bundle contract 2), is in `docs/published-generation-reload.md` ("When ontomark releases"). This is the open item above ("the bump to the ontomark release … which un-ignores two tests"); it stays open.
+
