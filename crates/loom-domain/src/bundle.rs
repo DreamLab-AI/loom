@@ -195,6 +195,7 @@ mod tests {
                 class_count: None,
                 content_digest: None,
                 page_count: None,
+                ontology_digest: None,
                 vocabulary_version: None,
                 stale_after: None,
             },

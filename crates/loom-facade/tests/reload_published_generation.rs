@@ -548,7 +548,8 @@ fn vault_build_bundle_is_accepted() {
 
 #[test]
 fn declared_corpus_digest_is_carried_not_compared() {
-    // `content_digest` in a C3 marker is the source-corpus digest. A mismatch is
+    // `content_digest` in a C3 marker is the build's digest of the published
+    // content, not of the serving artefacts. A mismatch is
     // DISCARDED, not refused; what is served and proved is the artefact digest.
     let mut f = C3::new();
     let artefact_digest = verified_bundle(&f.root).unwrap().content_digest;

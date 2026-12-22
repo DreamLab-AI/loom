@@ -156,6 +156,7 @@ pub fn generation_with_id(id: &str) -> Generation {
         page_count: None,
         vocabulary_version: None,
         stale_after: None,
+        ontology_digest: None,
     }
 }
 

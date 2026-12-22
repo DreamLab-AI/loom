@@ -151,8 +151,9 @@ pub struct PromoteReport {
 /// Reads `<data>/.generation.json`, verifies [`RECORDS_FILE`] against the digest
 /// and size the marker lists, builds [`ARTIFACT_FILE`] and [`SIDECAR_FILE`], and
 /// rewrites the marker with those two entries added (or replaced on a re-run)
-/// and a `derived` note naming their source. The marker's `content_digest` is
-/// the source-corpus digest (contract C3) and is left as it is. While the
+/// and a `derived` note naming their source. The marker's `content_digest`
+/// is the build's digest of the published content (contract C3), which this
+/// step does not change, and is left as it is. While the
 /// bundle changes, [`IN_FLIGHT`] is present, so the reload transition refuses
 /// to act on a half-promoted bundle.
 ///

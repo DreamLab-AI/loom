@@ -335,6 +335,7 @@ fn build_generation(index: &ScaffoldIndex) -> Generation {
         class_count: Some(index.class_count()),
         content_digest: None,
         page_count: None,
+        ontology_digest: None,
         vocabulary_version: None,
         stale_after: None,
     }

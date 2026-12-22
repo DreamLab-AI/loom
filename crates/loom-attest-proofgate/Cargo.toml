@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "AttestationLedger adapter → RuVector ProofGate/MutationLedger (build/CI-time only)."
+description = "AttestationLedger adapter → RuVector ProofGate/MutationLedger: the chained ledger behind CI attestations and the /loom/attest route."
 
 [dependencies]
 loom-domain = { path = "../loom-domain" }
