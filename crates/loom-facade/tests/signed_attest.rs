@@ -197,9 +197,13 @@ fn request(outcome: &str, event: &Value) -> Value {
     })
 }
 
+/// The human's key as the roster, and the keys that sign the requests here as
+/// the listed requesters.
 fn roster() -> Security {
+    let requesters = format!("{},{}", pubkey_hex(&agent()), pubkey_hex(&stranger()));
     Security {
         attest_signers: Some(SignerRoster::parse(&pubkey_hex(&human())).expect("roster")),
+        attest_requesters: Some(SignerRoster::parse(&requesters).expect("requesters")),
         ..Security::default()
     }
 }
@@ -364,7 +368,7 @@ async fn a_verified_decision_is_ledgered_under_the_key_that_signed_it() {
             "proposal": {
                 "event_id": request_id(CASE),
                 "signed_by": pubkey_hex(&agent()),
-                "signer_checked": false,
+                "signer_checked": true,
                 "level": "content",
                 "subject": IRI,
                 "stale_after": null,
@@ -693,35 +697,8 @@ async fn a_repeated_event_is_answered_with_the_row_it_already_has() {
     assert_eq!(verify["length"], 2);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_same_event_delivered_at_once_is_still_one_row() {
-    let rig = Rig::new(Some(roster()));
-    let event = decision_event(&human(), "promote");
-
-    let mut deliveries = Vec::new();
-    for _ in 0..12 {
-        let router = rig.env.router();
-        let body = request("promote", &event);
-        deliveries.push(tokio::spawn(async move {
-            call(router, "POST", "/loom/attest", Some(body)).await
-        }));
-    }
-    let mut created = 0;
-    let mut entry_ids = std::collections::BTreeSet::new();
-    for delivery in deliveries {
-        let (status, body) = delivery.await.expect("task");
-        match status {
-            StatusCode::CREATED => created += 1,
-            StatusCode::OK => {}
-            other => panic!("unexpected {other}: {body}"),
-        }
-        entry_ids.insert(body["entry_id"].as_str().expect("entry_id").to_owned());
-    }
-    assert_eq!(created, 1, "exactly one delivery appended");
-    assert_eq!(entry_ids.len(), 1, "every delivery was told the same row");
-    assert_eq!(rig.rows().len(), 1);
-    assert_eq!(rig.verify().await["ok"], true);
-}
+// Simultaneous deliveries of one event are in `decision_proposal.rs`, which starts
+// them together over a ledger that is slow to read.
 
 // --- 5. a ledger from before -------------------------------------------------
 
@@ -1327,7 +1304,10 @@ async fn an_expiry_whose_request_was_signed_inside_the_requester_set_is_accepted
 async fn without_a_requester_set_a_stranger_signed_request_is_still_accepted() {
     // Control: unset, behaviour is as before, and the row says the signer of
     // the request was not checked.
-    let rig = Rig::new(Some(expiry_security(Some("gateway"))));
+    let rig = Rig::new(Some(Security {
+        attest_requesters: None,
+        ..expiry_security(Some("gateway"))
+    }));
     let request = proposal_event(CASE, &json!(PAST));
     let (status, reply) = rig.attest_as(GATEWAY_TOKEN, expiry_with(&request)).await;
     assert_eq!(status, StatusCode::CREATED, "{reply}");
@@ -1343,7 +1323,10 @@ async fn a_configured_but_unloaded_requester_set_refuses_an_expiry() {
     let env = TestEnvBuilder::new()
         .with_ledger_path(&ledger)
         .with_unloaded_attest_requesters(&pubkey_hex(&proposer()))
-        .with_security(expiry_security(Some("gateway")))
+        .with_security(Security {
+            attest_requesters: None,
+            ..expiry_security(Some("gateway"))
+        })
         .build();
     let credential = format!("Bearer {GATEWAY_TOKEN}");
     let (status, _, reply) = send(

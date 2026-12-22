@@ -46,8 +46,10 @@
 //! `request_event`: the Loom then checks that it is the very event the decision
 //! cites and records its level, subject and expiry beside the decision
 //! ([`super::proposal`]). Only a decision checked that way can be reported with
-//! `authority: "ledger"`. Without the request the decision is still ledgered,
-//! with `authority: "relay"` and the reason.
+//! `authority: "ledger"`, and only with `LOOM_ATTEST_REQUESTERS` set, since any
+//! key can sign a request. Without the request the decision is still ledgered,
+//! with `authority: "relay"` and the reason. A repeat that brings the request
+//! appends a row recording it ([`Upgrade`]); it never lowers what is said.
 //!
 //! What an `approve` does depends on the proposal: it is recorded as `promote`
 //! for a content or schema proposal, as `demote` for a demotion, and as
@@ -90,7 +92,8 @@
 //! says whether that key was matched against `LOOM_ATTEST_REQUESTERS`. No read
 //! path in this service (`GET /loom/attest/verify`, `/health`, the MCP tools)
 //! presents an expiry row as a requester's identity or as provenance: `verify`
-//! lists only signed rows, and the rest never read the ledger.
+//! lists it only as an expiry ([`ExpiryNote`]), and the rest never read the
+//! ledger.
 //!
 //! An admitted expiry is ledgered as an *unsigned* row that admits nothing: `passed` is
 //! false, it carries no `event_id` (so it is not in `GET /loom/attest/verify`'s
@@ -106,6 +109,10 @@
 //! (`replaces_expiry`) and the case's outcome is the signed decision. The expiry
 //! row stays in the append-only chain as history. A decision signed after the
 //! deadline replaces nothing: the expiry stands.
+//!
+//! An expiry touches only a decision that cites the very request it was recorded
+//! for, and only while this node's settings still allow its caller and its
+//! request's signer.
 //!
 //! # Two signed decisions for one case
 //!
@@ -127,7 +134,7 @@
 //! An `expired` request that does carry an event is still judged as before: no
 //! signed action stands for an expiry, so it is refused (403).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -140,7 +147,7 @@ use loom_attest_proofgate::LedgerEntry;
 use loom_domain::{AttestationLedger, GateVerdict, Iri, LoomError};
 
 use super::decision_event::{
-    self, canonical_case_id, AttestPolicy, Claim, Refusal, VerifiedDecision,
+    self, canonical_case_id, AttestPolicy, Claim, Refusal, RequesterPolicy, VerifiedDecision,
 };
 use super::proposal::{self, Proposal};
 use crate::access::{Caller, CallerPolicy, ExpiryCallers};
@@ -224,6 +231,24 @@ pub struct AttestResponse {
     /// written; quoted separately because a caller reconciling several
     /// decisions compares heads, not entries.
     pub chain_head: String,
+    /// On a repeat of a decision that brings the request it cites, which the
+    /// ledger did not hold: whether that was recorded. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade: Option<Upgrade>,
+}
+
+/// [`AttestResponse::upgrade`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Upgrade {
+    /// Whether a row holding the request was appended.
+    pub recorded: bool,
+    /// That row's hash. The decision's own row is
+    /// [`entry_id`](AttestResponse::entry_id), and is as it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    /// Why nothing was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `GET /loom/attest/verify` body.
@@ -334,6 +359,9 @@ pub struct SignedRow {
     /// unknown is not `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopts: Option<bool>,
+    /// The later delivery that brought the request, when the first did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgraded: Option<Upgraded>,
     /// The event's own `created_at` (Unix seconds), the clock the relay orders
     /// decisions by. `None` only for a row that did not record it.
     pub event_created_at: Option<u64>,
@@ -352,8 +380,7 @@ pub struct SignedRow {
     /// tokens) or `supersession_not_stored` (the relay answers `error: failed
     /// to save event`: a newer kind-31403 by the same signer on this case is
     /// already stored), `proposal_expired` (signed after the deadline of the
-    /// proposal, or of the case's expiry row when that is the only deadline the
-    /// ledger holds; a supersession that rejects is exempt),
+    /// request it answers; a supersession that rejects is exempt),
     /// `decision_cites_no_request` (a first-order decision with no `e` tag naming
     /// a request), or `decision_event_created_at_out_of_window` (the
     /// event is dated more than seven days after the moment the row was
@@ -373,6 +400,32 @@ impl SignedRow {
     fn changes_nothing(&self) -> bool {
         self.adopts == Some(false) && self.action.as_deref() != Some("reject")
     }
+}
+
+/// The row that upgraded a decision ([`SignedRow::upgraded`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Upgraded {
+    /// That row's hash.
+    pub entry_id: String,
+    /// When the Loom ledgered it, Unix seconds.
+    pub at: i64,
+    /// The caller that delivered it; `null` when caller tokens were off.
+    pub by: Option<String>,
+}
+
+/// An expiry recorded for a case ([`CaseStanding::expiries`]).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExpiryNote {
+    /// The expiry row's hash.
+    pub entry_id: String,
+    /// The kind-31402 request it was recorded for.
+    pub request: Option<String>,
+    /// Whether it counts for a decision of this case: only for one that cites
+    /// that very request.
+    pub applies: bool,
+    /// Why it does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// One decision of a case, in [`CaseStanding::standing`], [`CaseStanding::chain`]
@@ -448,7 +501,8 @@ pub struct CaseStanding {
     /// itself checked the decision against its proposal: the ledger's chain
     /// verifies; the decision in force cites a signed request the Loom verified,
     /// names its subject and adopts its level, by the forum's rule; it was signed
-    /// before the proposal expired; the chain is one signer's own, about that one
+    /// before the proposal expired; a key in `LOOM_ATTEST_REQUESTERS` signed the
+    /// request; the chain is one signer's own, about that one
     /// request, and that signer did not sign the request; and nothing in the case
     /// was refused in an order only the relay knows. `relay` otherwise, a
     /// rejection included: it adopts nothing there is for the Loom to check.
@@ -458,6 +512,10 @@ pub struct CaseStanding {
     /// `ledger`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The case's expiries, and whether each counts for its decisions. At most
+    /// [`MAX_CASE_DECISIONS`], the first ones; absent when it has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expiries: Vec<ExpiryNote>,
 }
 
 /// The relay's `blocked: case_already_decided`.
@@ -524,8 +582,8 @@ struct RowFacts {
     cites: Cites,
     /// The event was signed after the deadline the ledger holds for it.
     late: bool,
-    /// The case has an expiry that relied on a request other than the one the
-    /// decision answers.
+    /// The case has an expiry, over a request a listed requester signed, that is
+    /// not the one the decision answers.
     expiry_elsewhere: bool,
 }
 
@@ -554,10 +612,8 @@ impl RowFacts {
 struct Grounds<'a> {
     /// The ledger's chain re-hashes and matches its checkpoint.
     chain_ok: bool,
-    /// The keys that may sign requests, when the operator configured them.
-    requesters: Option<&'a decision_event::SignerRoster>,
-    /// They are configured and were never loaded.
-    requesters_unloaded: bool,
+    /// Whose requests this node relies on.
+    requesters: &'a RequesterPolicy,
 }
 
 /// Whether `candidate` would replace `held` under the relay's rule for one
@@ -751,6 +807,13 @@ fn proposal_reasons(
     let Some(&head) = chain.last() else {
         return reasons;
     };
+    if matches!(grounds.requesters, RequesterPolicy::Unset) {
+        reasons.push(
+            "no requester list configured (LOOM_ATTEST_REQUESTERS), so the Loom cannot tell a \
+             genuine request from one anybody signed"
+                .to_owned(),
+        );
+    }
     let Some(proposal) = &rows[head].proposal else {
         reasons.push(
             "the request this decision answers was never presented to the Loom, so what it \
@@ -790,10 +853,7 @@ fn proposal_reasons(
                 .to_owned(),
         );
     }
-    let listed = grounds
-        .requesters
-        .is_none_or(|set| set.contains_hex(&proposal.signed_by));
-    if grounds.requesters_unloaded || !listed {
+    if !grounds.requesters.admits(&proposal.signed_by) {
         reasons.push(
             "the key that signed the request is not one this node loaded from \
              LOOM_ATTEST_REQUESTERS"
@@ -841,6 +901,7 @@ fn unreadable_case(
              from, so it cannot tell a supersession from a second first-order decision and \
              names no outcome"
         )),
+        expiries: Vec::new(),
     }
 }
 
@@ -963,6 +1024,7 @@ fn summarise_cases(
             }
             .to_owned(),
             reason: (!reasons.is_empty()).then(|| reasons.join("; ")),
+            expiries: Vec::new(),
         });
     }
     standings
@@ -1088,16 +1150,25 @@ pub(super) async fn attest(
         Admitted::AsSent => Ok(Judged {
             passed: req.outcome.admits(),
             detail: json!({ "digest": req.digest, "signer": req.signer, "at": req.at }),
+            upgrades: None,
         }),
         Admitted::Expiry(expiry) => judge_expiry(&st, &req, &expiry),
-        Admitted::Decision(decision, presented) => judge_decision(&st, &req, &decision, presented),
+        Admitted::Decision(decision, presented) => {
+            let caller = caller.as_ref().map(|c| c.0.name.as_str());
+            judge_decision(&st, &req, &decision, presented, caller)
+        }
     };
     let judged = match judged {
         Ok(judged) => judged,
         Err(response) => return *response,
     };
+    let kind = if judged.upgrades.is_some() {
+        UPGRADE
+    } else {
+        DECISION
+    };
     let verdict = GateVerdict {
-        predicate: format!("governance-decision:{}", req.outcome.as_str()),
+        predicate: format!("{kind}{}", req.outcome.as_str()),
         passed: judged.passed,
         detail: Some(judged.detail.to_string()),
         // The case is the subject: the ledger answers "what happened to case X",
@@ -1105,10 +1176,26 @@ pub(super) async fn attest(
         subject: Some(Iri::new(req.case_id)),
     };
     match st.ledger.attest(&verdict).await {
-        Ok(id) => respond(&st, StatusCode::CREATED, id.0),
+        Ok(id) => match judged.upgrades {
+            None => respond(&st, StatusCode::CREATED, id.0, None),
+            Some(decision_row) => {
+                let upgrade = Upgrade {
+                    recorded: true,
+                    entry_id: Some(id.0),
+                    reason: None,
+                };
+                respond(&st, StatusCode::OK, decision_row, Some(upgrade))
+            }
+        },
         Err(e) => ApiError::from(e).into_response(),
     }
 }
+
+/// The predicate of a decision's or an expiry's row, before its outcome.
+const DECISION: &str = "governance-decision:";
+/// The predicate of the row that adds its request to a decision already
+/// ledgered. Not a decision: nothing that counts [`DECISION`] rows counts it.
+const UPGRADE: &str = "governance-decision-upgrade:";
 
 /// What a new row records beyond its case and outcome.
 struct Judged {
@@ -1116,6 +1203,8 @@ struct Judged {
     passed: bool,
     /// The row's `detail`.
     detail: Value,
+    /// The hash of the decision's row, when this row only adds its request.
+    upgrades: Option<String>,
 }
 
 /// Judge an admitted expiry against what the ledger holds for its case.
@@ -1126,8 +1215,10 @@ fn judge_expiry(
 ) -> Result<Judged, Box<Response>> {
     let entries = st.ledger.entries().map_err(internal)?;
     let rows = ledger_rows(&entries);
-    let mut ledger = CaseRecords::read(&rows);
-    let recorded = ledger.expiry(&req.case_id).map(|e| e.entry_id.clone());
+    let mut ledger = CaseRecords::read(&rows, ExpiryRule::of(st));
+    let recorded = ledger
+        .expiry_on(&req.case_id, Some(&expiry.proposal.event_id))
+        .map(|e| e.entry_id.clone());
     ledger.add_proposal(&req.case_id, expiry.proposal.clone());
     let decided = rows.iter().any(|row| {
         row.case == req.case_id
@@ -1144,10 +1235,11 @@ fn judge_expiry(
     }
     if let Some(entry_id) = recorded {
         // The same expiry twice is one row.
-        return Err(Box::new(respond(st, StatusCode::OK, entry_id)));
+        return Err(Box::new(respond(st, StatusCode::OK, entry_id, None)));
     }
     Ok(Judged {
         passed: false,
+        upgrades: None,
         // An unsigned expiry names no signer: nobody signed it, and the
         // caller's word for one must not read as an attribution. It names
         // who recorded it and the signed request whose deadline it relied on.
@@ -1167,12 +1259,13 @@ fn judge_expiry(
 
 /// Judge a verified decision against its proposal and what the ledger holds for
 /// its case, or the response that ends the request: the row the event already
-/// has (200), or a refusal.
+/// has (200), or a refusal. `caller` is the authenticated caller, if any.
 fn judge_decision(
     st: &AppState,
     req: &AttestRequest,
     decision: &VerifiedDecision,
     presented: Option<Proposal>,
+    caller: Option<&str>,
 ) -> Result<Judged, Box<Response>> {
     let refuse = |refusal: &Refusal| {
         tracing::warn!(case_id = %req.case_id, %refusal, "attestation refused");
@@ -1180,7 +1273,17 @@ fn judge_decision(
     };
     let entries = st.ledger.entries().map_err(internal)?;
     let rows = ledger_rows(&entries);
-    let mut ledger = CaseRecords::read(&rows);
+    let mut ledger = CaseRecords::read(&rows, ExpiryRule::of(st));
+    let existing = rows
+        .iter()
+        .find(|row| row.text("event_id") == Some(decision.event_id.as_str()));
+    let repeats_outcome = presented.is_none()
+        && existing.is_some_and(|row| {
+            row.entry.predicate.strip_prefix(DECISION) == Some(req.outcome.as_str())
+        });
+    // What the case's decisions were worth before the request, when a repeat
+    // brings one the ledger does not hold.
+    let mut before = None;
     let cited = ledger.cited_by(
         &req.case_id,
         decision.request.as_deref(),
@@ -1196,11 +1299,16 @@ fn judge_decision(
                     .to_owned(),
             )));
         }
+        if existing.is_some() && ledger.proposal(&req.case_id, cited.as_deref()).is_none() {
+            before = Some(ledger.without_effect(&rows, &req.case_id));
+        }
         ledger.add_proposal(&req.case_id, presented);
     }
     let proposal = ledger.proposal(&req.case_id, cited.as_deref());
     let level = proposal.and_then(|p| p.level.as_deref());
-    if proposal::outcome_for(&decision.action, level) != Some(req.outcome) {
+    // What a delivery was accepted with stays good for its repeat, though the
+    // request has since told an `approve` apart.
+    if proposal::outcome_for(&decision.action, level) != Some(req.outcome) && !repeats_outcome {
         let hint = if decision.action == "approve" && proposal.is_none() {
             "; what an approve does depends on the request it answers: send it in request_event, \
              or record outcome `approve`"
@@ -1214,15 +1322,25 @@ fn judge_decision(
             req.outcome.as_str(),
         ))));
     }
-    if let Some(row) = rows
-        .iter()
-        .find(|row| row.text("event_id") == Some(decision.event_id.as_str()))
-    {
-        return Err(Box::new(respond(
-            st,
-            StatusCode::OK,
-            row.entry.entry_sha256.clone(),
-        )));
+    let adopted = proposal.is_some_and(|p| p.adopted_by(&decision.action, decision.iri.as_ref()));
+    if let Some(row) = existing {
+        let entry_id = row.entry.entry_sha256.clone();
+        let Some((before, proposal)) = before.zip(proposal) else {
+            return Err(Box::new(respond(st, StatusCode::OK, entry_id, None)));
+        };
+        let refused = if row.detail.get("event_request").is_none() {
+            Some(NO_CITATION)
+        } else if !adopted {
+            Some(NOTHING_ADOPTED)
+        } else if !ledger
+            .without_effect(&rows, &req.case_id)
+            .is_subset(&before)
+        {
+            Some(WOULD_LOWER)
+        } else {
+            None
+        };
+        return upgraded(st, req, decision, proposal, caller, entry_id, refused);
     }
     decision_event::check_created_at(decision.created_at, unix_now()).map_err(|r| refuse(&r))?;
 
@@ -1236,16 +1354,59 @@ fn judge_decision(
                 &decision.action,
             )
         });
-    let adopted = proposal.is_some_and(|p| p.adopted_by(&decision.action, decision.iri.as_ref()));
-    // A decision made in time REPLACES the case's expiry row, and names it. A
-    // late one does not: the proposal had closed.
+    // A decision made in time REPLACES the expiry of the request it cites, and
+    // names it. A late one does not: the proposal had closed.
     let replaces_expiry = ledger
-        .expiry(&req.case_id)
+        .expiry_on(&req.case_id, cited.as_deref())
         .filter(|_| !late)
         .map(|e| e.entry_id.as_str());
     Ok(Judged {
         passed: req.outcome.admits() && adopted && !late,
         detail: signed_detail(req, decision, proposal, replaces_expiry),
+        upgrades: None,
+    })
+}
+
+/// Why a later delivery that brings the request records nothing.
+const NO_CITATION: &str = "the decision was ledgered before the Loom recorded which request a \
+                           decision cites, so its case stays with the relay";
+const NOTHING_ADOPTED: &str = "the decision does not adopt that request, so there is nothing to \
+                               add to its row";
+const WOULD_LOWER: &str = "by that request a decision of this case was signed too late or adopts \
+                           nothing; a later delivery never lowers what is recorded";
+
+/// A repeat of the decision ledgered as `decision_row` brought the request it
+/// cites: the row that adds it, or, when `refused`, the answer that says why not.
+fn upgraded(
+    st: &AppState,
+    req: &AttestRequest,
+    decision: &VerifiedDecision,
+    proposal: &Proposal,
+    caller: Option<&str>,
+    decision_row: String,
+    refused: Option<&str>,
+) -> Result<Judged, Box<Response>> {
+    if let Some(reason) = refused {
+        let upgrade = Upgrade {
+            recorded: false,
+            entry_id: None,
+            reason: Some(reason.to_owned()),
+        };
+        let response = respond(st, StatusCode::OK, decision_row, Some(upgrade));
+        return Err(Box::new(response));
+    }
+    Ok(Judged {
+        passed: req.outcome.admits(),
+        // No `event_id`: this row is not a second decision.
+        detail: json!({
+            "digest": req.digest,
+            "at": req.at,
+            "upgrades_event": decision.event_id,
+            "upgrades_entry": decision_row,
+            "upgraded_by": caller,
+            "proposal": proposal,
+        }),
+        upgrades: Some(decision_row),
     })
 }
 
@@ -1277,19 +1438,19 @@ fn check_requester(
     prefix: &str,
 ) -> Result<bool, Box<Response>> {
     let (status, error, detail) = match &st.attest_requesters {
-        Some(set) if set.contains_hex(&proposal.signed_by) => return Ok(true),
-        Some(_) => (
+        RequesterPolicy::Unset | RequesterPolicy::AnyKeyForDevelopment => return Ok(false),
+        RequesterPolicy::Listed(set) if set.contains_hex(&proposal.signed_by) => return Ok(true),
+        RequesterPolicy::Listed(_) => (
             StatusCode::FORBIDDEN,
             format!("{prefix}requester_not_allowed"),
             "the case request was not signed by a key listed in LOOM_ATTEST_REQUESTERS",
         ),
-        None if st.config.attest_requesters.is_some() => (
+        RequesterPolicy::Unloaded => (
             StatusCode::SERVICE_UNAVAILABLE,
             "attest_requesters_not_loaded".to_owned(),
             "LOOM_ATTEST_REQUESTERS is set but the keys were never loaded into this node; \
              refusing rather than relying on a request whose signer is unchecked",
         ),
-        None => return Ok(false),
     };
     tracing::warn!(error, "case request refused");
     Err(Box::new(
@@ -1480,13 +1641,50 @@ fn ledger_rows(entries: &[LedgerEntry]) -> Vec<LedgerRow<'_>> {
         .collect()
 }
 
-/// A case's expiry row.
+/// An expiry row of a case.
 struct RecordedExpiry {
     entry_id: String,
-    /// The request it relied on; `None` for one recorded with signers off.
+    /// The request it was recorded for; `None` for one recorded with signers off.
     request: Option<String>,
     /// That request's deadline.
     stale_after: Option<i64>,
+    /// Its caller and its request's signer are ones this node's present settings
+    /// allow ([`ExpiryRule`]).
+    entitled: bool,
+    /// Its request's signer is on the list of requesters.
+    listed: bool,
+}
+
+/// Which recorded expiries count: the settings of the running node, applied to
+/// rows that may have been written under others.
+#[derive(Clone, Copy)]
+struct ExpiryRule<'a> {
+    callers: Option<&'a ExpiryCallers>,
+    requesters: &'a RequesterPolicy,
+}
+
+impl<'a> ExpiryRule<'a> {
+    fn of(st: &'a AppState) -> Self {
+        Self {
+            callers: st.expiry_callers.as_ref(),
+            requesters: &st.attest_requesters,
+        }
+    }
+
+    fn read(self, row: &LedgerRow<'_>) -> RecordedExpiry {
+        let signer = row.text("request_signed_by").unwrap_or_default();
+        let caller = row.text("expired_by").unwrap_or_default();
+        RecordedExpiry {
+            entry_id: row.entry.entry_sha256.clone(),
+            request: row.text("request_event_id").map(str::to_owned),
+            stale_after: row
+                .text("stale_after")
+                .and_then(|t| t.parse().ok().or_else(|| proposal::forum_instant(t))),
+            entitled: self.callers.is_some_and(|names| names.allows(caller))
+                && self.requesters.admits(signer),
+            listed: self.requesters.lists(signer),
+        }
+    }
 }
 
 /// What the ledger holds about one case besides its decisions.
@@ -1494,10 +1692,12 @@ struct RecordedExpiry {
 struct CaseRecord {
     /// The requests of the case the Loom verified, by event id.
     proposals: HashMap<String, Proposal>,
-    /// Its first expiry row.
-    expiry: Option<RecordedExpiry>,
+    /// Its expiry rows, in chain order.
+    expiries: Vec<RecordedExpiry>,
     /// The request each of its decisions answers, by decision event id.
     cited: HashMap<String, String>,
+    /// The later delivery that brought a decision's request, by decision event id.
+    upgrades: HashMap<String, Upgraded>,
 }
 
 /// [`CaseRecord`] for every case, by [`canonical_case_id`].
@@ -1505,9 +1705,19 @@ struct CaseRecord {
 struct CaseRecords(HashMap<String, CaseRecord>);
 
 impl CaseRecords {
-    fn read(rows: &[LedgerRow<'_>]) -> Self {
+    fn read(rows: &[LedgerRow<'_>], rule: ExpiryRule<'_>) -> Self {
         let mut records = Self::default();
         for row in rows {
+            if row.signed.is_none() && row.entry.predicate == "governance-decision:expired" {
+                let expiry = rule.read(row);
+                let entitled = expiry.entitled;
+                let record = records.0.entry(row.case.clone()).or_default();
+                record.expiries.push(expiry);
+                if !entitled {
+                    // Nothing in the row counts, the request it kept included.
+                    continue;
+                }
+            }
             if let Some(proposal) = row.proposal() {
                 records.add_proposal(&row.case, proposal);
             }
@@ -1521,15 +1731,18 @@ impl CaseRecords {
                     let record = records.0.entry(row.case.clone()).or_default();
                     record.cited.insert(signed.event_id.clone(), cited);
                 }
-            } else if row.entry.predicate == "governance-decision:expired" {
-                let record = records.0.entry(row.case.clone()).or_default();
-                record.expiry.get_or_insert_with(|| RecordedExpiry {
-                    entry_id: row.entry.entry_sha256.clone(),
-                    request: row.text("request_event_id").map(str::to_owned),
-                    stale_after: row
-                        .text("stale_after")
-                        .and_then(|t| t.parse().ok().or_else(|| proposal::parse_rfc3339(t))),
-                });
+            } else if row.entry.predicate.starts_with(UPGRADE) {
+                if let Some(event) = row.text("upgrades_event") {
+                    let record = records.0.entry(row.case.clone()).or_default();
+                    record
+                        .upgrades
+                        .entry(event.to_owned())
+                        .or_insert_with(|| Upgraded {
+                            entry_id: row.entry.entry_sha256.clone(),
+                            at: row.entry.ts,
+                            by: row.text("upgraded_by").map(str::to_owned),
+                        });
+                }
             }
         }
         records
@@ -1563,17 +1776,70 @@ impl CaseRecords {
         self.0.get(case)?.proposals.get(cited?)
     }
 
-    fn expiry(&self, case: &str) -> Option<&RecordedExpiry> {
-        self.0.get(case)?.expiry.as_ref()
+    /// The expiry recorded for the request a decision cites. One recorded for any
+    /// other request, or that does not count, is none of the decision's business.
+    fn expiry_on(&self, case: &str, cited: Option<&str>) -> Option<&RecordedExpiry> {
+        let cited = cited?;
+        self.0
+            .get(case)?
+            .expiries
+            .iter()
+            .find(|e| e.entitled && e.request.as_deref() == Some(cited))
     }
 
-    /// The deadline that applies to a decision: its own request's, when the Loom
-    /// verified that request, else the one the case's expiry relied on.
+    /// The deadline that applies to a decision: that of the request it cites, from
+    /// the request itself or from an expiry row that kept only its deadline.
     fn deadline(&self, case: &str, cited: Option<&str>) -> Option<i64> {
         match self.proposal(case, cited) {
             Some(proposal) => proposal.stale_after,
-            None => self.expiry(case)?.stale_after,
+            None => self.expiry_on(case, cited)?.stale_after,
         }
+    }
+
+    /// The case's decisions that, by the requests held here, were signed too late
+    /// or adopt nothing without being a rejection.
+    fn without_effect(&self, rows: &[LedgerRow<'_>], case: &str) -> HashSet<String> {
+        rows.iter()
+            .filter(|row| row.case == case)
+            .filter_map(|row| {
+                let signed = row.signed.as_ref()?;
+                let facts = self.facts(row, signed);
+                let shown = self.signed_row(row, signed, &facts)?;
+                (facts.late || shown.changes_nothing()).then_some(shown.event_id)
+            })
+            .collect()
+    }
+
+    /// The case's expiries as `verify` lists them.
+    fn expiry_notes(&self, case: &str) -> Vec<ExpiryNote> {
+        let Some(record) = self.0.get(case) else {
+            return Vec::new();
+        };
+        record
+            .expiries
+            .iter()
+            .take(MAX_CASE_DECISIONS)
+            .map(|expiry| {
+                let reason = match &expiry.request {
+                    None => Some("an expiry that names no request, so it is not applied"),
+                    Some(_) if !expiry.entitled => Some(
+                        "an expiry whose caller, or whose request's signer, is not entitled \
+                         under this node's settings, so it is not applied",
+                    ),
+                    Some(request) if !record.cited.values().any(|cited| cited == request) => Some(
+                        "an expiry recorded for another request than its decisions cite, so that \
+                         deadline is not applied",
+                    ),
+                    Some(_) => None,
+                };
+                ExpiryNote {
+                    entry_id: expiry.entry_id.clone(),
+                    request: expiry.request.clone(),
+                    applies: reason.is_none(),
+                    reason: reason.map(str::to_owned),
+                }
+            })
+            .collect()
     }
 
     fn facts(&self, row: &LedgerRow<'_>, signed: &SignedFacts) -> RowFacts {
@@ -1605,10 +1871,14 @@ impl CaseRecords {
             ledgered_at: u64::try_from(row.entry.ts).unwrap_or(0),
             unreadable: signed.unreadable,
             late,
-            expiry_elsewhere: self
-                .expiry(&row.case)
-                .and_then(|expiry| expiry.request.as_ref())
-                .is_some_and(|request| Some(request.as_str()) != cites.request()),
+            expiry_elsewhere: self.0.get(&row.case).is_some_and(|record| {
+                record.expiries.iter().any(|e| {
+                    e.entitled
+                        && e.listed
+                        && e.request.is_some()
+                        && e.request.as_deref() != cites.request()
+                })
+            }),
             cites,
         }
     }
@@ -1625,7 +1895,7 @@ impl CaseRecords {
         let recorded = row
             .entry
             .predicate
-            .strip_prefix("governance-decision:")
+            .strip_prefix(DECISION)
             .unwrap_or(&row.entry.predicate);
         let level = proposal.and_then(|p| p.level.as_deref());
         Some(SignedRow {
@@ -1648,6 +1918,11 @@ impl CaseRecords {
                 .zip(action)
                 .map(|(p, action)| p.adopted_by(action, row.detail.get("event_iri"))),
             proposal: proposal.cloned(),
+            upgraded: self
+                .0
+                .get(&row.case)
+                .and_then(|record| record.upgrades.get(&signed.event_id))
+                .cloned(),
             event_created_at: row.detail.get("event_created_at").and_then(Value::as_u64),
             supersedes: signed.supersedes.clone(),
             relay_would_refuse: None,
@@ -1666,7 +1941,12 @@ fn conflict(error: &str, detail: &str) -> Response {
 }
 
 /// Answer with the row's id and the chain head as it stands now.
-fn respond(st: &AppState, status: StatusCode, entry_id: String) -> Response {
+fn respond(
+    st: &AppState,
+    status: StatusCode,
+    entry_id: String,
+    upgrade: Option<Upgrade>,
+) -> Response {
     let chain_head = match st.ledger.head() {
         Ok(Some(head)) => head.entry_sha256,
         // An append that left no checkpoint is a broken ledger, not a partial
@@ -1684,6 +1964,7 @@ fn respond(st: &AppState, status: StatusCode, entry_id: String) -> Response {
         Json(AttestResponse {
             entry_id,
             chain_head,
+            upgrade,
         }),
     )
         .into_response()
@@ -1752,7 +2033,7 @@ pub(super) async fn verify(
         Err(e) => return ApiError::from(e).into_response(),
     };
     let rows = ledger_rows(&entries);
-    let records = CaseRecords::read(&rows);
+    let records = CaseRecords::read(&rows, ExpiryRule::of(&st));
     let (mut signed, facts): (Vec<SignedRow>, Vec<RowFacts>) = rows
         .iter()
         .filter_map(|row| {
@@ -1764,12 +2045,24 @@ pub(super) async fn verify(
     let any_signed = !signed.is_empty();
     let grounds = Grounds {
         chain_ok: ok,
-        requesters: st.attest_requesters.as_ref(),
-        requesters_unloaded: st.config.attest_requesters.is_some()
-            && st.attest_requesters.is_none(),
+        requesters: &st.attest_requesters,
     };
     // Standing depends on every row, so it is settled before anything is cut.
     let mut cases = standing_by_case(&mut signed, &facts, grounds);
+    for case in &mut cases {
+        case.expiries = records.expiry_notes(&case.case_id);
+        if let Some(reason) = &mut case.reason {
+            let left_out: BTreeSet<&str> = case
+                .expiries
+                .iter()
+                .filter_map(|expiry| expiry.reason.as_deref())
+                .collect();
+            for why in left_out {
+                reason.push_str("; the case has ");
+                reason.push_str(why);
+            }
+        }
+    }
     if let Some(case) = query.case_id.as_deref().map(canonical_case_id) {
         signed.retain(|row| row.case_id.as_ref() == Some(&case));
         cases.retain(|standing| standing.case_id == case);

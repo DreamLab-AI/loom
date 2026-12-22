@@ -415,10 +415,14 @@ pub struct Security {
     /// and the signer roster are both on.
     #[cfg(feature = "attest")]
     pub expiry_callers: Option<ExpiryCallers>,
-    /// The keys that may have signed the case request an unsigned expiry
-    /// relies on, when `LOOM_ATTEST_REQUESTERS` is set.
+    /// The keys that may have signed a case request, when
+    /// `LOOM_ATTEST_REQUESTERS` is set.
     #[cfg(feature = "attest")]
     pub attest_requesters: Option<crate::routes::decision_event::SignerRoster>,
+    /// `LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER` is `1`. Without effect while
+    /// `LOOM_ATTEST_REQUESTERS` is set.
+    #[cfg(feature = "attest")]
+    pub insecure_dev_trust_any_requester: bool,
 }
 
 impl Security {
@@ -466,6 +470,15 @@ impl Security {
                 .transpose()
                 .map_err(SecurityConfigError::AttestRequesters)?,
             #[cfg(feature = "attest")]
+            insecure_dev_trust_any_requester: match config
+                .insecure_dev_trust_any_requester
+                .as_deref()
+            {
+                None | Some("0") => false,
+                Some("1") => true,
+                Some(_) => return Err(SecurityConfigError::TrustAnyRequester),
+            },
+            #[cfg(feature = "attest")]
             attest_signers: config
                 .attest_signers
                 .as_deref()
@@ -508,6 +521,9 @@ pub enum SecurityConfigError {
     /// `LOOM_ATTEST_REQUESTERS` holds something that is not a public key.
     #[cfg(feature = "attest")]
     AttestRequesters(crate::routes::decision_event::RosterError),
+    /// `LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER` is neither `1` nor `0`.
+    #[cfg(feature = "attest")]
+    TrustAnyRequester,
 }
 
 impl fmt::Display for SecurityConfigError {
@@ -525,6 +541,11 @@ impl fmt::Display for SecurityConfigError {
             Self::ExpiryCallers(e) => write!(f, "LOOM_ATTEST_EXPIRY_CALLERS refused: {e}"),
             #[cfg(feature = "attest")]
             Self::AttestRequesters(e) => write!(f, "LOOM_ATTEST_REQUESTERS refused: {e}"),
+            #[cfg(feature = "attest")]
+            Self::TrustAnyRequester => f.write_str(
+                "LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER refused: it is 1 (development only) or \
+                 unset",
+            ),
         }
     }
 }
@@ -540,6 +561,8 @@ impl std::error::Error for SecurityConfigError {
             Self::ExpiryCallers(e) => Some(e),
             #[cfg(feature = "attest")]
             Self::AttestRequesters(e) => Some(e),
+            #[cfg(feature = "attest")]
+            Self::TrustAnyRequester => None,
         }
     }
 }

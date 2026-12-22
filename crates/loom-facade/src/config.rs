@@ -133,12 +133,17 @@ pub struct Config {
     /// whatever this says. See `docs/auth-and-signed-attest.md`.
     pub attest_expiry_callers: Option<String>,
     /// `LOOM_ATTEST_REQUESTERS` (unset). Comma-separated 64-hex Nostr public
-    /// keys that may have signed the case request (kind 31402) an unsigned
-    /// `expired` outcome relies on. Set, an expiry whose request was signed by
-    /// any other key is refused (403 `expiry_requester_not_allowed`). Unset,
-    /// the signer of that request is not checked and the expiry is the named
-    /// caller's word. See `docs/auth-and-signed-attest.md`.
+    /// keys that may have signed a case request (kind 31402). Set, a request
+    /// signed by any other key is refused, with a decision
+    /// (`requester_not_allowed`) or an expiry (`expiry_requester_not_allowed`).
+    /// Unset, the signer of a request is not checked and no case is ever
+    /// reported with `authority: "ledger"`. See `docs/auth-and-signed-attest.md`.
     pub attest_requesters: Option<String>,
+    /// `LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER` (unset). For development only: `1`
+    /// lets `authority: "ledger"` be given while `LOOM_ATTEST_REQUESTERS` is
+    /// unset, whoever signed the request. Any value but `1` or `0` stops the
+    /// process.
+    pub insecure_dev_trust_any_requester: Option<String>,
 }
 
 impl Config {
@@ -184,6 +189,9 @@ impl Config {
             attest_signers: env_opt_string("LOOM_ATTEST_SIGNERS"),
             attest_expiry_callers: env_opt_string("LOOM_ATTEST_EXPIRY_CALLERS"),
             attest_requesters: env_opt_string("LOOM_ATTEST_REQUESTERS"),
+            insecure_dev_trust_any_requester: env_opt_string(
+                "LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER",
+            ),
         }
     }
 
@@ -233,6 +241,7 @@ impl Default for Config {
             attest_signers: None,
             attest_expiry_callers: None,
             attest_requesters: None,
+            insecure_dev_trust_any_requester: None,
         }
     }
 }

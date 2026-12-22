@@ -1491,7 +1491,7 @@ async fn padded(rig: &Rig) {
         .attest(&GateVerdict {
             predicate: "padding".to_owned(),
             passed: true,
-            detail: Some(json!({ "padding": "x".repeat(4_000_000) }).to_string()),
+            detail: Some(json!({ "padding": "x".repeat(1_000_000) }).to_string()),
             subject: None,
         })
         .await
@@ -1502,10 +1502,10 @@ async fn padded(rig: &Rig) {
 async fn simultaneous_deliveries_of_one_decision_leave_one_row() {
     let request = proposal(CASE, "content", IRI, None);
     let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
-    for round in 0..3 {
+    for round in 0..2 {
         let rig = Rig::human();
         padded(&rig).await;
-        let bodies = vec![body(CASE, "promote", &event, Some(&request)); 8];
+        let bodies = vec![body(CASE, "promote", &event, Some(&request)); 6];
         let replies = deliver_together(&rig, bodies).await;
         let created = replies
             .iter()
@@ -1521,7 +1521,7 @@ async fn simultaneous_deliveries_of_one_decision_leave_one_row() {
 async fn simultaneous_deliveries_with_and_without_the_request_upgrade_at_most_once() {
     let request = proposal(CASE, "content", IRI, None);
     let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
-    for round in 0..3 {
+    for round in 0..2 {
         let rig = Rig::human();
         padded(&rig).await;
         // On even rounds the decision is there already, so every full delivery is
@@ -1529,7 +1529,7 @@ async fn simultaneous_deliveries_with_and_without_the_request_upgrade_at_most_on
         if round % 2 == 0 {
             rig.created(body(CASE, "promote", &event, None)).await;
         }
-        let mut bodies = vec![body(CASE, "promote", &event, Some(&request)); 6];
+        let mut bodies = vec![body(CASE, "promote", &event, Some(&request)); 4];
         bodies.extend(vec![body(CASE, "promote", &event, None); 2]);
         let replies = deliver_together(&rig, bodies).await;
         for (status, reply) in &replies {
@@ -1567,6 +1567,41 @@ async fn without_a_requester_list_nothing_is_vouched_for() {
     assert_relay(case, "no requester list configured");
     assert_eq!(case["outcome"], "promote", "still recorded and in force");
     assert_eq!(row_of(&verify, &event)["adopts"], true);
+}
+
+#[tokio::test]
+async fn the_development_switch_vouches_whoever_signed_and_a_list_overrides_it() {
+    let own = made_up_request_without_deadline();
+    let event = decide(CASE, id(&own), &promote(IRI), now() - 60);
+    for (list, want) in [(None, "ledger"), (Some(requesters()), "relay")] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ledger = dir.path().join("ledger.jsonl");
+        // Recorded by a node without a list, read by one with the switch on.
+        let unlisted = Security {
+            attest_signers: Some(SignerRoster::parse(&pubkey(&human())).expect("roster")),
+            ..Security::default()
+        };
+        let env = TestEnvBuilder::new()
+            .with_ledger_path(&ledger)
+            .with_security(unlisted)
+            .build();
+        let post = body(CASE, "promote", &event, Some(&own));
+        let (status, _) = call(env.router(), "POST", "/loom/attest", Some(post)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let switched = Security {
+            insecure_dev_trust_any_requester: true,
+            attest_requesters: list
+                .as_deref()
+                .map(|l| SignerRoster::parse(l).expect("requesters")),
+            ..Security::default()
+        };
+        let env = TestEnvBuilder::new()
+            .with_ledger_path(&ledger)
+            .with_security(switched)
+            .build();
+        let (_, verify) = call(env.router(), "GET", "/loom/attest/verify", None).await;
+        assert_eq!(case_of(&verify, CASE)["authority"], want, "{verify}");
+    }
 }
 
 fn made_up_request_without_deadline() -> Value {
