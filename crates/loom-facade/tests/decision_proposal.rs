@@ -947,6 +947,24 @@ async fn the_case_id_is_compared_with_the_d_tag_and_not_only_the_digest() {
     assert_eq!(rig.rows().len(), 0);
 }
 
+/// With no request presented, the decision's own `d` tag is all that ties the
+/// digest to what was signed.
+#[tokio::test]
+async fn a_decision_alone_is_refused_for_another_digest() {
+    let request = proposal(CASE, "content", IRI, None);
+    let event = decide(CASE, id(&request), &promote(IRI), now() - 60);
+    let rig = Rig::human();
+    let mut other = body(CASE, "promote", &event, None);
+    other["digest"] = json!("0".repeat(64));
+    let (status, reply) = rig.post(other).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert!(reply["detail"]
+        .as_str()
+        .expect("detail")
+        .contains("digest is not the decision event's"));
+    assert_eq!(rig.rows().len(), 0);
+}
+
 #[tokio::test]
 async fn an_expiry_checks_the_requests_d_tag_against_the_digest_and_takes_only_one() {
     let past = json!(1_600_000_000);
