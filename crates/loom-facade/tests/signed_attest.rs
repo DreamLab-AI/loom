@@ -12,8 +12,12 @@
 //!    authenticated caller sending it, the request carries the case's signed
 //!    kind-31402 request, and that request's `stale_after` has passed by the
 //!    service's clock. Then it is an unsigned row that admits nothing.
-//! 7. A later valid signed decision for the case replaces the expiry: a human's
-//!    signed decision is never pre-empted by an unsigned event.
+//! 7. A valid signed decision for the case replaces the expiry when it was signed
+//!    before the deadline, however late it is delivered. One signed after it is
+//!    recorded and never in force.
+//!
+//! What a decision adopts, and when the Loom vouches for it, is in
+//! `decision_proposal.rs`.
 #![cfg(feature = "attest")]
 
 mod common;
@@ -30,7 +34,6 @@ use loom_facade::Security;
 
 /// A proposal digest: the 31402's `d` tag, and so the 31403's (contract C5).
 const CASE: &str = "4f1c2d3e5a6b7c8d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f";
-const REQUEST_EVENT: &str = "aa11bb22cc33dd44ee55ff6600778899aabbccddeeff00112233445566778899";
 const IRI: &str = "urn:ngm:class:test-page";
 
 /// The moment the tests treat as "when the events were signed": an hour ago,
@@ -59,6 +62,10 @@ fn human() -> SigningKey {
 }
 fn stranger() -> SigningKey {
     SigningKey::from_slice(&[0x22; 32]).expect("a valid secret key")
+}
+/// The agent whose proposal the decisions answer.
+fn agent() -> SigningKey {
+    SigningKey::from_slice(&[0x44; 32]).expect("a valid secret key")
 }
 fn pubkey_hex(key: &SigningKey) -> String {
     hex::encode(key.verifying_key().to_bytes())
@@ -127,10 +134,32 @@ fn event_sha256(event: &Value) -> String {
     hex::encode(Sha256::digest(&canonical))
 }
 
+/// The signed content proposal of `case` that a decision here answers, with no
+/// expiry.
+fn case_request(case: &str) -> Value {
+    let tag = |name: &str, value: &str| vec![name.to_owned(), value.to_owned()];
+    sign_at(
+        &agent(),
+        31402,
+        &[
+            tag("d", case),
+            tag("context_url", IRI),
+            tag("level", "content"),
+            tag("panel", "ontology-governance"),
+        ],
+        &json!({ "iri": IRI, "level": "content" }).to_string(),
+        base() - 3_600,
+    )
+}
+
+fn request_id(case: &str) -> String {
+    case_request(case)["id"].as_str().expect("id").to_owned()
+}
+
 fn tags_for(d: &str) -> Vec<Vec<String>> {
     vec![
         vec!["d".to_owned(), d.to_owned()],
-        vec!["e".to_owned(), REQUEST_EVENT.to_owned()],
+        vec!["e".to_owned(), request_id(d)],
     ]
 }
 
@@ -154,7 +183,7 @@ fn decision_event_at(key: &SigningKey, action: &str, created_at: u64) -> Value {
     sign_at(key, 31403, &tags_for(CASE), &content, created_at)
 }
 
-/// What Agentbox sends: the old body plus the event. `signer` here is a lie on
+/// The old body plus the event and the request it answers. `signer` here is a lie on
 /// purpose, to show the row does not take it from the body.
 fn request(outcome: &str, event: &Value) -> Value {
     json!({
@@ -164,6 +193,7 @@ fn request(outcome: &str, event: &Value) -> Value {
         "signer": "human:npub1whoeverthecallersays",
         "at": "2026-09-22T12:00:00Z",
         "decision_event": event,
+        "request_event": case_request(CASE),
     })
 }
 
@@ -328,6 +358,18 @@ async fn a_verified_decision_is_ledgered_under_the_key_that_signed_it() {
             "event_sha256": event_sha256,
             "signer": format!("human:{}", pubkey_hex(&human())),
             "outcome": "promote",
+            "action": "promote",
+            "request": request_id(CASE),
+            "subject": IRI,
+            "proposal": {
+                "event_id": request_id(CASE),
+                "signed_by": pubkey_hex(&agent()),
+                "signer_checked": false,
+                "level": "content",
+                "subject": IRI,
+                "stale_after": null,
+            },
+            "adopts": true,
             "event_created_at": signed_at(),
             "in_force": true,
         }])
@@ -361,15 +403,19 @@ async fn each_signed_outcome_is_ledgered_as_what_it_means() {
 }
 
 #[tokio::test]
-async fn the_older_outcome_key_and_a_bare_digest_are_understood() {
+async fn the_older_outcome_key_is_not_a_decision_and_a_bare_digest_is_understood() {
+    // The forum reads `action` only: `outcome` alone names no decision.
     let rig = Rig::new(Some(roster()));
     let event = sign(
         &human(),
         31403,
         &tags_for(CASE),
-        &json!({"outcome": "demote", "case_id": CASE}).to_string(),
+        &json!({"outcome": "demote", "iri": IRI, "case_id": CASE}).to_string(),
     );
-    let mut body = request("demote", &event);
+    let (status, body) = rig.attest(request("demote", &event)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let mut body = request("demote", &decision_event(&human(), "demote"));
     body["digest"] = json!(CASE.to_uppercase());
     let (status, body) = rig.attest(body).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -554,7 +600,7 @@ async fn a_genuine_event_that_does_not_authorise_the_request_is_403() {
     let no_d = sign(
         &human(),
         31403,
-        &[vec!["e".to_owned(), REQUEST_EVENT.to_owned()]],
+        &[vec!["e".to_owned(), request_id(CASE)]],
         &promote,
     );
     refused("no d tag", request("promote", &no_d), StatusCode::FORBIDDEN).await;
@@ -805,9 +851,9 @@ async fn with_tokens_and_a_roster_the_caller_is_checked_before_the_event() {
 /// An `expired` request with no decision event and no request event.
 fn expiry() -> Value {
     let mut body = request("expired", &Value::Null);
-    body.as_object_mut()
-        .expect("object")
-        .remove("decision_event");
+    let fields = body.as_object_mut().expect("object");
+    fields.remove("decision_event");
+    fields.remove("request_event");
     body
 }
 
@@ -815,13 +861,7 @@ fn expiry() -> Value {
 /// proposal digest, and the content is the `PatchProposal` with its
 /// `stale_after` (contract C4).
 fn proposal_event(case: &str, stale_after: &Value) -> Value {
-    let content = json!({ "iri": IRI, "stale_after": stale_after }).to_string();
-    sign(
-        &stranger(),
-        31402,
-        &[vec!["d".to_owned(), case.to_owned()]],
-        &content,
-    )
+    proposal_event_by(&stranger(), case, stale_after)
 }
 
 /// The same request, signed by `key`.
@@ -830,7 +870,11 @@ fn proposal_event_by(key: &SigningKey, case: &str, stale_after: &Value) -> Value
     sign(
         key,
         31402,
-        &[vec!["d".to_owned(), case.to_owned()]],
+        &[
+            vec!["d".to_owned(), case.to_owned()],
+            vec!["level".to_owned(), "content".to_owned()],
+            vec!["panel".to_owned(), "ontology-governance".to_owned()],
+        ],
         &content,
     )
 }
@@ -1133,27 +1177,45 @@ async fn without_a_roster_expiry_is_ledgered_as_before_and_decisions_may_follow_
 
 // --- 7. a signed decision is never pre-empted by an unsigned expiry ----------
 
+/// The case's proposal, its deadline passed, and a first-order decision on it.
+fn expired_and_decided(action: &str, signed_after: i64) -> (Value, Value) {
+    let deadline = base() + 1_000;
+    let past = proposal_event(CASE, &json!(deadline));
+    let mut tags = tags_for(CASE);
+    past["id"].as_str().expect("id").clone_into(&mut tags[1][1]);
+    let decision = sign_at(
+        &human(),
+        31403,
+        &tags,
+        &json!({ "action": action, "iri": IRI }).to_string(),
+        deadline
+            .checked_add_signed(signed_after)
+            .expect("a time after 1970"),
+    );
+    (past, decision)
+}
+
+const DECISIONS: [(&str, &str); 4] = [
+    ("promote", "promote"),
+    ("approve", "promote"),
+    ("reject", "reject"),
+    ("demote", "demote"),
+];
+
 #[tokio::test]
-async fn a_signed_decision_after_an_expiry_replaces_it() {
-    for (action, outcome) in [
-        ("promote", "promote"),
-        ("approve", "promote"),
-        ("reject", "reject"),
-        ("demote", "demote"),
-    ] {
+async fn a_decision_signed_before_the_deadline_replaces_an_expiry_recorded_first() {
+    for (action, outcome) in DECISIONS {
         let rig = Rig::new(Some(expiry_security(Some("gateway"))));
-        let (status, _) = rig
-            .attest_as(
-                GATEWAY_TOKEN,
-                expiry_with(&proposal_event(CASE, &json!(PAST))),
-            )
-            .await;
+        // Signed in the expiry second, which is in time, and delivered late.
+        let (past, event) = expired_and_decided(action, 0);
+        let (status, _) = rig.attest_as(GATEWAY_TOKEN, expiry_with(&past)).await;
         assert_eq!(status, StatusCode::CREATED);
 
         // Delivered by any attest caller, the human's decision is ledgered.
-        let event = decision_event(&human(), action);
-        let (status, body) = rig.attest_as(OTHER_TOKEN, request(outcome, &event)).await;
-        assert_eq!(status, StatusCode::CREATED, "{action}: {body}");
+        let mut body = request(outcome, &event);
+        body["request_event"] = past.clone();
+        let (status, reply) = rig.attest_as(OTHER_TOKEN, body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{action}: {reply}");
         let rows = rig.rows();
         assert_eq!(rows.len(), 2, "{action}");
         assert_eq!(
@@ -1164,24 +1226,48 @@ async fn a_signed_decision_after_an_expiry_replaces_it() {
         assert_eq!(rows[1].1["replaces_expiry"], rows[0].0["entry_sha256"]);
         let verify = rig.verify_as(GATEWAY_TOKEN).await;
         assert_eq!(verify["ok"], true);
-        assert_eq!(
-            verify["signed"].as_array().map(Vec::len),
-            Some(1),
-            "{verify}"
-        );
+        assert_eq!(row_of(&verify, &event)["in_force"], true, "{verify}");
 
         // The case is decided now: a second expiry is refused, and the same
         // decision again is the row it already has.
-        let (status, body) = rig
-            .attest_as(
-                GATEWAY_TOKEN,
-                expiry_with(&proposal_event(CASE, &json!(PAST))),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
-        let (status, _) = rig.attest_as(OTHER_TOKEN, request(outcome, &event)).await;
+        let (status, reply) = rig.attest_as(GATEWAY_TOKEN, expiry_with(&past)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        let (status, _) = rig.attest_as(OTHER_TOKEN, body).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(rig.rows().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_decision_signed_after_the_deadline_is_recorded_and_never_in_force() {
+    // The relay: `blocked: proposal_expired`, whatever the decision says.
+    for (action, outcome) in DECISIONS {
+        for expiry_first in [true, false] {
+            let rig = Rig::new(Some(expiry_security(Some("gateway"))));
+            let (past, event) = expired_and_decided(action, 1);
+            let mut body = request(outcome, &event);
+            body["request_event"] = past.clone();
+            let mut deliveries = vec![expiry_with(&past), body];
+            if !expiry_first {
+                // A late decision does not close the case to its expiry.
+                deliveries.reverse();
+            }
+            for delivery in deliveries {
+                let (status, reply) = rig.attest_as(GATEWAY_TOKEN, delivery).await;
+                assert_eq!(status, StatusCode::CREATED, "{action}: {reply}");
+            }
+            let (row, detail) = &rig.rows()[usize::from(expiry_first)];
+            assert_eq!(detail["event_id"], event["id"]);
+            assert_eq!(row["passed"], false, "{action}: nothing was admitted");
+            assert!(detail.get("replaces_expiry").is_none(), "{detail}");
+            let verify = rig.verify_as(GATEWAY_TOKEN).await;
+            let row = row_of(&verify, &event);
+            assert_eq!(row["in_force"], false, "{action}: {row}");
+            assert_eq!(row["relay_would_refuse"], "proposal_expired");
+            let case = case_of(&verify, CASE);
+            assert!(case["outcome"].is_null(), "{action}: {case}");
+            assert_eq!(case["authority"], "relay");
+        }
     }
 }
 
@@ -1352,7 +1438,7 @@ fn supersession(
 ) -> Value {
     let tags = vec![
         vec!["d".to_owned(), case.to_owned()],
-        vec!["e".to_owned(), REQUEST_EVENT.to_owned()],
+        vec!["e".to_owned(), request_id(case)],
         vec![
             "e".to_owned(),
             target.to_owned(),
@@ -1360,13 +1446,15 @@ fn supersession(
             "supersedes".to_owned(),
         ],
     ];
-    let content = json!({ "action": action, "reasoning": "a changed decision" }).to_string();
+    let content =
+        json!({ "action": action, "iri": IRI, "reasoning": "a changed decision" }).to_string();
     sign_at(key, 31403, &tags, &content, created_at)
 }
 
 /// A first-order 31403 for `case`.
 fn first_order(key: &SigningKey, case: &str, action: &str, created_at: u64) -> Value {
-    let content = json!({ "action": action, "reasoning": "the first decision" }).to_string();
+    let content =
+        json!({ "action": action, "iri": IRI, "reasoning": "the first decision" }).to_string();
     sign_at(key, 31403, &tags_for(case), &content, created_at)
 }
 
@@ -1378,6 +1466,7 @@ fn request_for(case: &str, outcome: &str, event: &Value) -> Value {
         "signer": "human:whoever",
         "at": "2026-12-21T09:00:00Z",
         "decision_event": event,
+        "request_event": case_request(case),
     })
 }
 
@@ -1518,7 +1607,8 @@ async fn an_event_dated_far_in_the_future_is_refused_and_nothing_is_recorded() {
     let reject = decision_event_at(&human(), "reject", base());
     let verify = deliver(&rig, &[("reject", &reject)]).await;
     assert_eq!(case_of(&verify, CASE)["outcome"], "reject", "{verify}");
-    assert_eq!(case_of(&verify, CASE)["authority"], "ledger");
+    // A rejection adopts nothing the Loom could check: the relay's to say.
+    assert_eq!(case_of(&verify, CASE)["authority"], "relay");
 }
 
 #[tokio::test]
@@ -1774,14 +1864,18 @@ async fn the_supersedes_marker_is_read_as_the_relay_reads_it() {
     ];
     let content = json!({ "action": "reject", "reasoning": "x" }).to_string();
     let misplaced = sign_at(&human(), 31403, &tags, &content, base() + 100);
-    let verify = deliver_for(
-        &rig,
-        &[
-            (CASE_A, "promote", &promote),
-            (CASE_A, "reject", &misplaced),
-        ],
-    )
-    .await;
+    deliver_for(&rig, &[(CASE_A, "promote", &promote)]).await;
+    // Its unmarked `e` tag reads as the request it cites, which is not the
+    // case's, so the case's request cannot be presented with it.
+    let mut body = request_for(CASE_A, "reject", &misplaced);
+    let (status, _) = rig.attest(body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    body.as_object_mut()
+        .expect("object")
+        .remove("request_event");
+    let (status, reply) = rig.attest(body).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    let verify = rig.verify().await;
     assert_eq!(case_of(&verify, CASE_A)["outcome"], "promote", "{verify}");
     let row = row_of(&verify, &misplaced);
     assert_eq!(row["relay_would_refuse"], "case_already_decided");
@@ -1834,8 +1928,12 @@ async fn old_shape_ledger(rows: &[OldRow<'_>]) -> tempfile::TempDir {
             detail["decision_event"] = kept.clone();
         }
         let verdict = GateVerdict {
-            predicate: format!("governance-decision:{}", row.outcome),
-            passed: row.outcome == "promote",
+            // It recorded an `approve` as a promotion.
+            predicate: match row.outcome {
+                "approve" => "governance-decision:promote".to_owned(),
+                other => format!("governance-decision:{other}"),
+            },
+            passed: ["promote", "approve"].contains(&row.outcome),
             detail: Some(detail.to_string()),
             subject: Some(Iri::new(row.case.to_owned())),
         };
@@ -1883,7 +1981,13 @@ async fn an_old_supersession_whose_signed_event_is_kept_is_recovered_and_honoure
     assert_eq!(verify["ok"], true, "{verify}");
     let case = case_of(&verify, OLD_CASE);
     assert_eq!(case["outcome"], "reject", "{verify}");
-    assert_eq!(case["authority"], "ledger", "{verify}");
+    assert_eq!(case["authority"], "relay", "{verify}");
+    assert!(
+        case["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("never presented")),
+        "an old row did not record what it answers: {case}"
+    );
     let row = row_of(&verify, &reject);
     assert_eq!(row["supersedes"], promote["id"], "{row}");
     assert_eq!(row["in_force"], true);
@@ -1969,6 +2073,25 @@ async fn a_lone_old_row_is_still_read_as_the_decision_in_force() {
     let case = case_of(&verify, OLD_CASE);
     assert_eq!(case["outcome"], "promote", "{verify}");
     assert_eq!(row_of(&verify, &promote)["in_force"], true);
+    // But what it answered was never recorded, so the Loom does not vouch for it.
+    assert_eq!(case["authority"], "relay", "{case}");
+}
+
+#[tokio::test]
+async fn an_old_approve_recorded_as_a_promotion_reads_as_an_approve() {
+    // It may have approved a demotion: the row does not say.
+    let approve = first_order(&human(), OLD_CASE, "approve", base());
+    let dir = old_shape_ledger(&[OldRow {
+        case: OLD_CASE,
+        outcome: "approve",
+        event: &approve,
+        ledgered_at: base() + 10,
+        kept_event: None,
+    }])
+    .await;
+    let verify = Rig::over(dir, Some(roster())).verify().await;
+    assert_eq!(case_of(&verify, OLD_CASE)["outcome"], "approve", "{verify}");
+    assert_eq!(case_of(&verify, OLD_CASE)["authority"], "relay");
 }
 
 #[tokio::test]
@@ -2004,8 +2127,11 @@ async fn a_promote_dated_decades_ahead_is_never_in_force_and_the_later_reject_is
     );
     assert_eq!(row_of(&verify, &real)["in_force"], true);
     assert_eq!(case["refused"][0]["event_id"], future["id"]);
-    assert_eq!(
-        case["authority"], "ledger",
+    assert!(
+        !case["reason"]
+            .as_str()
+            .expect("an old row's reason")
+            .contains("arrival order"),
         "a date the clock refuses does not depend on arrival order: {case}"
     );
 }

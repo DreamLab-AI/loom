@@ -394,7 +394,9 @@ pub struct LabelHit {
     pub predicate: String,
 }
 
-/// The graph adapter's health, surfaced verbatim in `/health`.
+/// The graph adapter's health. `/health` serves it without the text of any
+/// statement (no `rejected`, and one fixed sentence for `error`); the
+/// authenticated `GET /loom/generation` carries that text, shortened.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct GraphStatus {
     pub available: bool,

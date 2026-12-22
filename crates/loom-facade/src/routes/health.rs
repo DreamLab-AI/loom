@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use loom_domain::{ScoreScale, ServingIdentity};
+use loom_domain::{GraphStatus, ScoreScale, ServingIdentity};
 
 use crate::build_info::BuildInfo;
 use crate::state::{AppState, ConfidenceStats};
@@ -47,8 +47,11 @@ pub struct HealthResponse {
     /// `null` when there is no backend configured (Python parity).
     pub backend_reachable: Option<bool>,
     pub index_classes: usize,
-    /// `GraphStatus` — `{available, triples, loaded_files, error, version_iri,
-    /// rejected_statements, rejected, partial, served_graph_digest}`.
+    /// `GraphStatus` without the text of any statement ([`public_graph`]) —
+    /// `{available, triples, loaded_files, error, version_iri,
+    /// rejected_statements, partial, served_graph_digest}`. `error` is `null` or
+    /// one fixed sentence; which statements were left out, and why a graph was
+    /// refused, is in the authenticated `GET /loom/generation` under `graph`.
     ///
     /// `served_graph_digest` is the digest of the graph the store SERVES, over
     /// the statements actually loaded (see `GraphStatus::served_graph_digest`
@@ -157,6 +160,46 @@ pub struct ServingBundleBlock {
     pub disk_matches_loaded: bool,
 }
 
+/// The most characters of a left-out statement, or of the reason a graph was
+/// refused, that `GET /loom/generation` carries.
+const MAX_STATEMENT_CHARS: usize = 300;
+
+/// `text`, cut to [`MAX_STATEMENT_CHARS`] characters and `...` when it is longer.
+fn shortened(text: &str) -> String {
+    match text.char_indices().nth(MAX_STATEMENT_CHARS) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// The graph status for a route that needs no token: counts, never the text of a
+/// statement. That text comes from the corpus, and nothing bounds its length.
+fn public_graph(graph: &GraphStatus) -> Value {
+    let mut value = super::to_value(graph);
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("rejected");
+        if graph.error.is_some() {
+            fields.insert(
+                "error".to_owned(),
+                json!("the graph store did not load; GET /loom/generation says why"),
+            );
+        }
+    }
+    value
+}
+
+/// What the graph store left out or refused, shortened, for the authenticated
+/// `GET /loom/generation`. The store keeps a handful of samples; the promotion
+/// record carries every statement in full.
+pub(super) fn left_out(graph: &GraphStatus) -> Value {
+    json!({
+        "rejected_statements": graph.rejected_statements,
+        "partial": graph.partial,
+        "rejected": graph.rejected.iter().map(|s| shortened(s)).collect::<Vec<_>>(),
+        "error": graph.error.as_deref().map(shortened),
+    })
+}
+
 pub(super) async fn health(State(st): State<AppState>) -> Response {
     let backend_configured = !st.config.backend_url.is_empty();
     // `backend_reachable` is null when there is no backend (Python parity).
@@ -215,7 +258,7 @@ pub(super) async fn health(State(st): State<AppState>) -> Response {
         backend,
         backend_reachable,
         index_classes: st.retriever.class_count(),
-        graph: super::to_value(&graph),
+        graph: public_graph(&graph),
         semantic,
         generation,
         serving_bundle,

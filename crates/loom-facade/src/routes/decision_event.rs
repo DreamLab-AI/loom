@@ -12,13 +12,16 @@
 //! - a `d` tag, which is BOTH the case id and the proposal digest. The 31402
 //!   request is published under `d = <digest of the proposal>` and the 31403
 //!   answers under the same `d`. There is no separate digest field;
-//! - an `e` tag naming the 31402 event it answers;
+//! - an `e` tag naming the 31402 event it answers ([`super::proposal::request_link`]).
+//!   A supersession carries none; its `e` tag is marked `supersedes`;
 //! - `content`: JSON whose `action` is the decision (`approve`, `reject`,
-//!   `promote`, `demote`, …). Older publishers wrote `outcome` instead.
+//!   `promote`, `demote`, …), read by [`super::proposal::SignedAction`] exactly as
+//!   the forum reads it.
 //!
-//! So the request's `case_id` must equal the `d` tag, its `digest` must be the
-//! same value (an optional `sha256:` prefix and hex case aside), and its
-//! `outcome` must be the one the signed `action` means.
+//! So the request's `case_id` must equal the `d` tag and its `digest` must be the
+//! same value (an optional `sha256:` prefix and hex case aside). Whether its
+//! `outcome` is the one the signed `action` means depends on the proposal
+//! ([`super::proposal::outcome_for`]), which the route looks up.
 //!
 //! The cryptography is `k256` (BIP-340 Schnorr) and `sha2`; this module only
 //! arranges the bytes NIP-01 says to hash.
@@ -30,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::attest::DecisionOutcome;
+use super::proposal::{self, Proposal, SignedAction};
 
 /// The forum's `ActionResponse` kind: a human's signed decision on a case.
 pub const KIND_ACTION_RESPONSE: u64 = 31403;
@@ -174,6 +177,12 @@ impl SignerRoster {
         self.keys.contains(key)
     }
 
+    /// Whether the key written as `hex` is on the roster.
+    #[must_use]
+    pub fn contains_hex(&self, hex: &str) -> bool {
+        lower_hex(hex).is_some_and(|key| self.contains(&key))
+    }
+
     /// How many distinct keys are listed.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -277,8 +286,6 @@ pub struct Claim<'a> {
     pub case_id: &'a str,
     /// The request's `digest`.
     pub digest: &'a str,
-    /// The request's `outcome`.
-    pub outcome: DecisionOutcome,
 }
 
 /// A decision event that passed every check.
@@ -294,8 +301,13 @@ pub struct VerifiedDecision {
     pub created_at: u64,
     /// The `action` the human signed, verbatim.
     pub action: String,
+    /// The kind-31402 it cites ([`proposal::request_link`]), 64 lower-case hex.
+    pub request: Option<String>,
+    /// The `iri` its content names ([`proposal::named_iri`]).
+    pub iri: Option<Value>,
     /// The decision event this one supersedes, from its `supersedes`-marked
-    /// `e` tag ([`supersedes_target`]); `None` for a first-order decision.
+    /// `e` tag ([`supersedes_target`]), 64 lower-case hex; `None` for a
+    /// first-order decision.
     pub supersedes: Option<String>,
 }
 
@@ -339,17 +351,44 @@ pub fn verify(
             event.pubkey
         )));
     }
-    let action = check_binding(&event, claim)?;
-    let supersedes = supersedes_target(&event.tags).map(str::to_owned);
+    check_binding(&event, claim)?;
+    let action = SignedAction::read(&event.content).ok_or_else(|| {
+        Refusal::NotAuthorised(
+            "the decision event's content names no action the forum can read (a string \
+             `action`, once, in lower case; `promote` and `demote` also name their `iri`)"
+                .to_owned(),
+        )
+    })?;
+    if proposal::outcome_for(action.as_str(), None).is_none() {
+        return Err(Refusal::NotAuthorised(format!(
+            "the decision event says `{}`, which is not a ledger outcome",
+            action.as_str()
+        )));
+    }
+    let iri = proposal::named_iri(&event.content).map_err(Refusal::Malformed)?;
 
     Ok(VerifiedDecision {
-        supersedes,
+        supersedes: event_id_in(supersedes_target(&event.tags), "supersedes")?,
+        request: event_id_in(proposal::request_link(&event.tags), "cites as its request")?,
+        iri,
+        action: action.as_str().to_owned(),
         event_sha256: canonical_event_sha256(&event),
         event_id: event.id,
         pubkey: event.pubkey,
         created_at: event.created_at,
-        action,
     })
+}
+
+/// An event id out of an `e` tag: 64 lower-case hex, the one spelling an id has.
+/// The relay refuses any other, so a row never records one.
+fn event_id_in(id: Option<&str>, what: &str) -> Result<Option<String>, Refusal> {
+    match id {
+        Some(id) if !is_lower_hex64(id) => Err(Refusal::Malformed(format!(
+            "the event the decision event {what} is not named by a full event id (64 \
+             lower-case hex)"
+        ))),
+        id => Ok(id.map(str::to_owned)),
+    }
 }
 
 /// Steps one to three: the event is well-formed, its id is the hash of its
@@ -378,62 +417,40 @@ fn verify_integrity(event: &Value, field: &str) -> Result<(NostrEvent, [u8; 32])
     Ok((event, pubkey))
 }
 
-/// A case's kind-31402 request that passed [`verify_case_request`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CaseRequest {
-    /// The request event's id, lower-case hex.
-    pub event_id: String,
-    /// The key that signed the request event, lower-case hex. Proven only to
-    /// have signed these bytes; nothing says it is a proposer or that the
-    /// relay holds the event.
-    pub pubkey: String,
-    /// The proposal's `stale_after` as written (RFC 3339 text, or Unix
-    /// seconds as a number rendered in decimal).
-    pub stale_after: String,
-    /// The same instant in Unix seconds.
-    pub stale_after_unix: i64,
-}
-
-/// Verify `event` as the signed kind-31402 request of `case_id`, and read the
-/// deadline its `PatchProposal` content carries.
+/// Verify `event` as a signed kind-31402 request of `case_id`, and read what it
+/// proposes and until when.
 ///
 /// The order: well-formed; id equals the NIP-01 hash; BIP-340 signature valid
 /// for the event's own key; kind 31402; exactly one `d` tag, equal to
-/// `case_id` and to `digest` (contract C5); a `stale_after` this parser vouches
-/// for.
+/// `case_id` and to `digest` (contract C5); an expiry, if it declares one, that
+/// the relay would enforce ([`Proposal::read`]).
 ///
 /// # What this does and does not prove
 /// It proves that the bytes presented are a well-formed, correctly signed
-/// kind-31402 whose `d` tag is this case and whose content states a deadline.
-/// It does **not** prove who the signer is, that the signer is a proposer, that
-/// the relay holds the event, or that the case exists anywhere: anybody can
-/// sign such an event with a fresh key for any case id and any deadline, and
-/// the caller that presents it chose what it presented. This function checks
-/// the signer against nothing; [`CaseRequest::pubkey`] reports it so the route
-/// can match it against the operator's `LOOM_ATTEST_REQUESTERS` set when one is
-/// configured, and so the ledger row can say which key it was.
+/// kind-31402 whose `d` tag is this case. It does **not** prove who the signer
+/// is, that the signer is a proposer, that the relay holds the event, or that
+/// the case exists anywhere: anybody can sign such an event with a fresh key for
+/// any case id and any deadline, and the caller that presents it chose what it
+/// presented. This function checks the signer against nothing;
+/// [`Proposal::signed_by`] reports it so the route can match it against the
+/// operator's `LOOM_ATTEST_REQUESTERS` set when one is configured, and so the
+/// ledger row can say which key it was. What ties a request to a *decision* is
+/// the decision's own signed `e` tag, which the route compares.
 ///
-/// `stale_after` is read as the forum reads it (nostr-bbs-core
-/// `stale_after_from_content`): an integer is Unix seconds; a string must be
-/// RFC 3339 with an offset. Anything else is refused rather than guessed,
-/// because a guessed deadline closes a case a human was still looking at.
+/// `stale_after` is read as the contract states it: an integer is Unix seconds;
+/// a string must be RFC 3339 with an offset. Anything else is refused rather
+/// than guessed, because a guessed deadline closes a case a human was still
+/// looking at.
 ///
 /// # Errors
-/// The first [`Refusal`] met: [`Refusal::Malformed`] (422) for a missing or
-/// unreadable event or deadline, [`Refusal::Unverified`] (401),
+/// The first [`Refusal`] met: [`Refusal::Malformed`] (422) for an event or a
+/// deadline that cannot be read, [`Refusal::Unverified`] (401),
 /// [`Refusal::NotAuthorised`] (403) for the wrong kind or case.
 pub fn verify_case_request(
-    event: Option<&Value>,
+    event: &Value,
     case_id: &str,
     digest: &str,
-) -> Result<CaseRequest, Refusal> {
-    let event = event.ok_or_else(|| {
-        Refusal::Malformed(
-            "request_event is required for an unsigned expiry: the case's complete signed \
-             kind-31402 request, whose content carries stale_after"
-                .to_owned(),
-        )
-    })?;
+) -> Result<Proposal, Refusal> {
     let (event, _) = verify_integrity(event, "request_event")?;
     if event.kind != KIND_ACTION_REQUEST {
         return Err(Refusal::NotAuthorised(format!(
@@ -447,35 +464,13 @@ pub fn verify_case_request(
             "case_id is not the request event's `d` tag".to_owned(),
         ));
     }
-    if digest_key(d) != digest_key(digest) {
+    if canonical_case_id(d) != canonical_case_id(digest) {
         return Err(Refusal::NotAuthorised(
             "digest is not the request event's `d` tag".to_owned(),
         ));
     }
-    let unreadable = || {
-        Refusal::Malformed(
-            "the request event's content carries no stale_after this service can read \
-             (Unix seconds, or RFC 3339 with an offset)"
-                .to_owned(),
-        )
-    };
-    let content: Value = serde_json::from_str(&event.content).map_err(|_| unreadable())?;
-    let raw = content.get("stale_after").ok_or_else(unreadable)?;
-    let (stale_after, stale_after_unix) = if let Some(n) = raw.as_i64() {
-        (n.to_string(), n)
-    } else {
-        let text = raw.as_str().ok_or_else(unreadable)?;
-        let parsed =
-            time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-                .map_err(|_| unreadable())?;
-        (text.to_owned(), parsed.unix_timestamp())
-    };
-    Ok(CaseRequest {
-        event_id: event.id,
-        pubkey: event.pubkey,
-        stale_after,
-        stale_after_unix,
-    })
+    Proposal::read(&event.id, &event.pubkey, &event.tags, &event.content)
+        .map_err(Refusal::Malformed)
 }
 
 /// The one `d` tag of `event`.
@@ -491,6 +486,14 @@ fn single_d_tag(event: &NostrEvent) -> Result<&str, Refusal> {
             "the event must carry exactly one `d` tag".to_owned(),
         )),
     }
+}
+
+/// Whether `text` is an id or a key in the one spelling NIP-01 gives it.
+pub(super) fn is_lower_hex64(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Decode exactly `N` bytes of lower-case hex. NIP-01 fixes the case, and an
@@ -549,78 +552,44 @@ fn canonical_event_sha256(event: &NostrEvent) -> String {
     hex::encode(Sha256::digest(&bytes))
 }
 
-/// Step six: the event is about this case, this digest and this outcome.
-/// Returns the signed `action`.
-fn check_binding(event: &NostrEvent, claim: &Claim<'_>) -> Result<String, Refusal> {
-    let mut d_tags = event
-        .tags
-        .iter()
-        .filter(|tag| tag.first().map(String::as_str) == Some("d"))
-        .map(|tag| tag.get(1).map_or("", String::as_str));
-    let (Some(d), None) = (d_tags.next(), d_tags.next()) else {
-        return Err(Refusal::NotAuthorised(
-            "the decision event must carry exactly one `d` tag".to_owned(),
-        ));
-    };
+/// Step six: the event is about this case and this digest.
+fn check_binding(event: &NostrEvent, claim: &Claim<'_>) -> Result<(), Refusal> {
+    let d = single_d_tag(event)?;
     if d != claim.case_id {
         return Err(Refusal::NotAuthorised(
             "case_id is not the decision event's `d` tag".to_owned(),
         ));
     }
     // Contract C5: the `d` tag is also the proposal digest.
-    if digest_key(d) != digest_key(claim.digest) {
+    if canonical_case_id(d) != canonical_case_id(claim.digest) {
         return Err(Refusal::NotAuthorised(
             "digest is not the decision event's `d` tag".to_owned(),
         ));
     }
-
-    let action = signed_action(&event.content).ok_or_else(|| {
-        Refusal::NotAuthorised("the decision event's content names no action".to_owned())
-    })?;
-    match outcome_for_action(&action) {
-        Some(outcome) if outcome == claim.outcome => Ok(action),
-        Some(_) | None => Err(Refusal::NotAuthorised(format!(
-            "the decision event says `{action}`, which is not outcome `{}`",
-            claim.outcome.as_str()
-        ))),
-    }
+    Ok(())
 }
 
-/// A digest as compared: without an optional `sha256:` prefix, and lower-case
-/// when it is 64 hex characters. Agentbox sends `sha256:<hex>` while the `d`
-/// tag carries the bare hex.
-fn digest_key(digest: &str) -> String {
-    let bare = digest.trim();
-    let bare = bare.strip_prefix("sha256:").unwrap_or(bare);
+/// The one spelling of a case id, which is also the proposal digest: without
+/// surrounding whitespace or a `sha256:` prefix (in any case), and lower-case
+/// when what is left is 64 hex characters. Agentbox sends `sha256:<hex>` as the
+/// digest while the `d` tag carries the bare hex.
+///
+/// Every comparison of two case ids goes through this function: matching a
+/// digest to a `d` tag, finding a case's rows, tying an expiry to its case and
+/// grouping `GET /loom/attest/verify`. With signers on, `POST /loom/attest`
+/// refuses a `case_id` that is not already in this form.
+#[must_use]
+pub fn canonical_case_id(id: &str) -> String {
+    const PREFIX: &str = "sha256:";
+    let bare = id.trim();
+    let bare = match bare.get(..PREFIX.len()) {
+        Some(prefix) if prefix.eq_ignore_ascii_case(PREFIX) => &bare[PREFIX.len()..],
+        _ => bare,
+    };
     if bare.len() == 64 && bare.bytes().all(|b| b.is_ascii_hexdigit()) {
         bare.to_ascii_lowercase()
     } else {
         bare.to_owned()
-    }
-}
-
-/// The decision in a 31403's content: `action`, or `outcome` from older
-/// publishers. Agentbox reads the two in the same order.
-fn signed_action(content: &str) -> Option<String> {
-    let content: Value = serde_json::from_str(content).ok()?;
-    ["action", "outcome"]
-        .iter()
-        .find_map(|key| content.get(key).and_then(Value::as_str))
-        .map(str::to_owned)
-}
-
-/// The ledger outcome a signed action stands for, if it stands for one.
-///
-/// `approve` is the forum's answer to an ontology amendment, which Agentbox
-/// applies as a promotion; the row keeps the signed word beside the outcome.
-/// `amend`, `delegate` and `precedent` are not ledger outcomes, and nobody
-/// signs an expiry, so `expired` has no event that could authorise it.
-fn outcome_for_action(action: &str) -> Option<DecisionOutcome> {
-    match action {
-        "promote" | "approve" => Some(DecisionOutcome::Promote),
-        "demote" => Some(DecisionOutcome::Demote),
-        "reject" => Some(DecisionOutcome::Reject),
-        _ => None,
     }
 }
 
@@ -776,7 +745,6 @@ mod tests {
         let claim = Claim {
             case_id: "c",
             digest: "c",
-            outcome: DecisionOutcome::Promote,
         };
         let signer = event["pubkey"].as_str().expect("pubkey");
 
@@ -858,39 +826,19 @@ mod tests {
     #[test]
     fn digests_compare_without_prefix_or_case() {
         let hex64 = "4F1C2D3E5A6B7C8D9E0F1A2B3C4D5E6F708192A3B4C5D6E7F8091A2B3C4D5E6F";
-        assert_eq!(digest_key(hex64), digest_key(&format!("sha256:{hex64}")));
-        assert_eq!(digest_key(hex64), hex64.to_lowercase());
-        assert_eq!(digest_key("sha256:deadbeef"), digest_key("deadbeef"));
-        assert_ne!(digest_key("case-1"), digest_key("case-2"));
-        assert_ne!(digest_key("Case-1"), digest_key("case-1"));
-    }
-
-    #[test]
-    fn only_decisions_that_are_ledger_outcomes_map_to_one() {
         assert_eq!(
-            outcome_for_action("promote"),
-            Some(DecisionOutcome::Promote)
+            canonical_case_id(hex64),
+            canonical_case_id(&format!("sha256:{hex64}"))
         );
+        assert_eq!(canonical_case_id(hex64), hex64.to_lowercase());
         assert_eq!(
-            outcome_for_action("approve"),
-            Some(DecisionOutcome::Promote)
+            canonical_case_id("sha256:deadbeef"),
+            canonical_case_id("deadbeef")
         );
-        assert_eq!(outcome_for_action("demote"), Some(DecisionOutcome::Demote));
-        assert_eq!(outcome_for_action("reject"), Some(DecisionOutcome::Reject));
-        for other in ["amend", "delegate", "precedent", "expired", "Promote", ""] {
-            assert_eq!(outcome_for_action(other), None, "{other:?}");
-        }
-        assert_eq!(
-            signed_action(r#"{"action":"promote","outcome":"demote"}"#).as_deref(),
-            Some("promote"),
-            "`action` wins over the older `outcome`"
-        );
-        assert_eq!(
-            signed_action(r#"{"outcome":"demote"}"#).as_deref(),
-            Some("demote")
-        );
-        assert_eq!(signed_action("approved, thanks"), None);
-        assert_eq!(signed_action(r#"{"action":7}"#), None);
+        assert_eq!(canonical_case_id(" SHA256:deadbeef\n"), "deadbeef");
+        assert_eq!(canonical_case_id("sha256"), "sha256");
+        assert_ne!(canonical_case_id("case-1"), canonical_case_id("case-2"));
+        assert_ne!(canonical_case_id("Case-1"), canonical_case_id("case-1"));
     }
 
     #[test]
