@@ -36,7 +36,7 @@ verified files. A legacy mirror marker
 the live node carries one until the first vault-build promotion.
 
 For the HP checkout layout, the supplied user service explicitly runs compose
-`up --no-deps --force-recreate loom`; it does not restart the model, Agentbox or
+`up --no-deps --force-recreate loom`; it does not restart the model or
 other services. Adjust the reviewed absolute paths before installing it elsewhere.
 The old image and generation must remain available for operator rollback. Run one
 manual tick with the same arguments and inspect the receipt before enabling the
@@ -114,71 +114,68 @@ producing a valid new upstream bundle and activating it remain distinct work.
 
 The timer reloads what is already in `data/`; it never builds or fetches. A node
 therefore follows `visionGraph` only as fast as someone publishes. One publication
-has three steps, and only the last touches HP.
+has three steps, all on the Loom's host, and the nightly promotion runs them.
 
 <!-- lands with ontomark step 10 -->
-**1. Build** from a clean `visionGraph` checkout with a released `ontomark`. Pin
-`ontomark` to a release tag and checksum, never to a branch, and confirm
+**1. Build** on the Loom's host from a clean `visionGraph` checkout with a released `ontomark`.
+`deploy/loom-nightly-promotion.sh` does steps 1 to 3 every night; this is the same work by
+hand. Pin `ontomark` to a release tag and checksum, never to a branch, and confirm
 `ontomark --version` reports the release's CLI version. The release pin file
-`deploy/ontomark-release.env` pins the published Linux x86-64 asset (tag and sha256; today
-`v0.9.0`). Read the file, not this document, for the current pin. The typed serving readers use the independent
-`ontomark-compile` crate release with its reasoner disabled. The `vault` baked into agentbox images up to at least
-2026-10-02 (0.1.0) predates the portable-records file and writes JSONL under the
-database's name, `ontology-corpus.rvdb`, which `promote_vault_build` cannot use,
-so do not use it. Install the released binary into a private directory (agentbox
-bakes `ontomark` once its flake input moves to the tag):
+`deploy/ontomark-release.env` pins the published Linux x86-64 asset (tag and sha256). Read
+the file, not this document, for the current pin. The typed serving readers use the
+`ontomark-compile` crate from the same release line with its reasoner disabled. The paths
+below are the nightly's defaults for the HP checkout layout (`~/githubs/loom`,
+`~/githubs/visionGraph`, `~/.local/state/loom`). The Agentbox workspace this section used to
+build in is retired, and so is the `vault` binary it baked, which could not produce a
+promotable bundle.
 
 ```bash
 source deploy/ontomark-release.env
-mkdir -p ~/workspace/loom-publish/ontomark/bin
+PUB=~/.local/state/loom/manual
+mkdir -p "$PUB/ontomark/bin"
 gh release download "$ONTOMARK_RELEASE_TAG" --repo "$ONTOMARK_RELEASE_REPO" \
-  --pattern "$ONTOMARK_ASSET" --dir ~/workspace/loom-publish/ontomark
-printf '%s  %s\n' "$ONTOMARK_SHA256" \
-  "$HOME/workspace/loom-publish/ontomark/$ONTOMARK_ASSET" | sha256sum --check --strict
-install -m755 ~/workspace/loom-publish/ontomark/"$ONTOMARK_ASSET" \
-  ~/workspace/loom-publish/ontomark/bin/ontomark
-SHA=$(git -C ~/workspace/visionGraph rev-parse --short=9 HEAD)
-~/workspace/loom-publish/ontomark/bin/ontomark --repo ~/workspace/visionGraph \
-  build --out ~/workspace/loom-publish/$SHA --with-rvdb --stats
+  --pattern "$ONTOMARK_ASSET" --dir "$PUB/ontomark"
+printf '%s  %s\n' "$ONTOMARK_SHA256" "$PUB/ontomark/$ONTOMARK_ASSET" | sha256sum --check --strict
+install -m755 "$PUB/ontomark/$ONTOMARK_ASSET" "$PUB/ontomark/bin/ontomark"
+git -C ~/githubs/visionGraph fetch --quiet origin
+SHA=$(git -C ~/githubs/visionGraph rev-parse origin/HEAD)
+git clone --quiet --shared --no-checkout ~/githubs/visionGraph "$PUB/src-$SHA"
+git -C "$PUB/src-$SHA" checkout --quiet --detach "$SHA"
+# The flags of visionGraph's publish workflow, plus --with-rvdb (Loom only); see the
+# comment above the build in deploy/loom-nightly-promotion.sh for what each does.
+$PUB/ontomark/bin/ontomark --repo "$PUB/src-$SHA" \
+  --profile "$PUB/src-$SHA/ontology/profile/profile.yaml" build \
+  --vault all --out "$PUB/$SHA" --publish-out "$PUB/publish-$SHA" \
+  --with-markdown-mirror --certificate-out "$PUB/$SHA/certificate" --stats \
+  --with-rvdb >"$PUB/build-$SHA.out"
 ```
 
 `data/` in the output holds the Loom bundle, with `.generation.json` listing its
-artefacts by path relative to `data/`.
+artefacts by path relative to `data/`. `--with-rvdb` calls the embedder at
+`ONTOMARK_EMBED_ENDPOINT` (default `http://192.168.2.132:9997/v1/embeddings`).
 
-**2. Promote and verify** in its own process:
-
-```bash
-cd ~/workspace/loom
-CARGO_TARGET_DIR=~/workspace/loom-publish/loom-target \
-  cargo build --release -p loom-vector-ruvector --bin promote_vault_build
-~/workspace/loom-publish/loom-target/release/promote_vault_build \
-  --data ~/workspace/loom-publish/$SHA/data
-CARGO_TARGET_DIR=~/workspace/loom-publish/loom-target \
-  cargo build --release -p loom-facade --bin reload_published_generation
-~/workspace/loom-publish/loom-target/release/reload_published_generation verify \
-  --data-dir ~/workspace/loom-publish/$SHA/data
-```
-
-**3. Copy to HP under the in-flight marker**, from the machinelearn host shell (HP
-is reachable only from there). The agentbox workspace is
-`/mnt/nvme/docker/volumes/multi-agent-docker_workspace/_data` on that host. Never
-use `--delete`: `data/` also holds `ledger.jsonl`, the attestation chain.
+**2. Make the semantic artefact and verify**, in its own process:
 
 ```bash
-SRC=/mnt/nvme/docker/volumes/multi-agent-docker_workspace/_data/loom-publish/$SHA/data
-rsync -a "$SRC"/ john@10.10.10.1:githubs/loom/data.$SHA/
-ssh john@10.10.10.1 "set -e; cd ~/githubs/loom
-  rm -rf data.rollback; cp -a data data.rollback # previous generation + ledger
-  touch data/.promotion-in-flight
-  rsync -a --exclude .generation.json data.$SHA/ data/
-  cp data.$SHA/.generation.json data/.generation.json.new
-  mv data/.generation.json.new data/.generation.json
-  rm data/.promotion-in-flight"
+cd ~/githubs/loom
+cargo build --release -p loom-vector-ruvector --bin promote_vault_build
+cargo build --release -p loom-facade --bin promote_generation --bin reload_published_generation
+target/release/promote_vault_build --data "$PUB/$SHA/data"
+target/release/reload_published_generation verify --data-dir "$PUB/$SHA/data"
 ```
 
-The marker is replaced last and atomically, and the in-flight file makes any tick
-that runs during the copy refuse rather than reload a half-copied bundle. The next
-tick, or a manual one, then restarts `loom` and writes `served`.
+**3. Install** with `promote_generation` (next section), which validates the bundle, installs
+it under the in-flight marker with the marker renamed last, and logs it. Never copy files
+into `data/` by hand: `data/` also holds `ledger.jsonl`, the attestation chain, and
+`promotions.jsonl`.
+
+```bash
+target/release/promote_generation --bundle "$PUB/$SHA/data" --data-dir ~/githubs/loom/data \
+  --source-repo ~/githubs/visionGraph --log ~/githubs/loom/data/promotions.jsonl \
+  --promoted-by "$USER"
+```
+
+The next reload tick, or a manual one, then restarts `loom` and writes `served`.
 
 ## Promotion and rollback
 
@@ -216,7 +213,9 @@ the directory is left uncommitted, which the service and the reload tick both re
 
 **Where the log is.** `<data-dir>/promotions.jsonl` unless `--log` says otherwise (the nightly uses
 the default). Fields: `generation`, `source_repository`, `source_remote`, `commit`, `built_by`,
-`promoted_at`, `promoted_by`, `previous_generation`, `content_digest`, `bundle`.
+`promoted_at`, `promoted_by`, `previous_generation`, `content_digest`, `bundle`; and, when present,
+`rejected_count`, `rejected_statements` (statements the graph store leaves out) and
+`served_graph_digest`.
 
 ```bash
 tail -n 3 ~/githubs/loom/data/promotions.jsonl | jq .
@@ -248,8 +247,10 @@ A bundle that has been pruned cannot be re-promoted; rebuild it from its commit.
 **The nightly** (`deploy/loom-nightly-promotion.sh`, with a user service and timer at 03:15 plus up
 to ten minutes of delay) fetches visionGraph, resolves `origin/HEAD`, and exits 0 with `current` if
 that generation is already installed and verifies. Otherwise it builds from a clean detached clone
-with the `ontomark` pinned in `deploy/ontomark-release.env` (downloaded once, sha256-verified, cached
-under `~/.local/state/loom/ontomark/<tag>/`) and the flags below, builds the semantic database with
+with the `ontomark` release that the revision's own publish workflow names (tag and sha256; the
+release repository stays the Loom's). `deploy/ontomark-release.env` is the fallback when the revision
+names none, and the override with `LOOM_ONTOMARK_PIN=local`. The binary is sha256-verified and cached
+under `~/.local/state/loom/ontomark/<tag>/`. The nightly uses the flags below, builds the semantic database with
 `promote_vault_build`,
 renames the finished bundle to `~/.local/state/loom/bundles/<sha>` and runs `promote_generation`. The
 build happens outside the data directory, so the service never sees a half-built bundle. It does not
@@ -261,10 +262,12 @@ calls ontomark), plus one Loom addition:
 
 ```text
 before: ontomark --repo CLONE build --out OUT --with-rvdb --stats
-after:  ontomark --repo CLONE build --vault all --out OUT --publish-out WORK/publish \
+after:  ontomark --repo CLONE [--profile CLONE/ontology/profile/profile.yaml] \
+            build --vault all --out OUT --publish-out WORK/publish \
             --with-markdown-mirror --certificate-out OUT/certificate --stats --with-rvdb
 ```
 
+- From the publish workflow: `--profile`, passed only when the revision has that file.
 - From the publish workflow: `--vault all`, `--out`, `--publish-out`, `--with-markdown-mirror`,
   `--certificate-out` (below `--out`, as in the workflow) and `--stats`. Only the paths differ: a
   private output directory, and the staging tree beside the bundle so it is not retained.
@@ -287,6 +290,86 @@ Checked on 16 November 2026 with the real pinned `ontomark` v0.9.0 (asset sha256
 `promote_vault_build`, `promote_generation` into an empty data directory and
 `reload_published_generation verify` all succeeded. The Loom installs the 21 artefacts the marker lists;
 the certificate, markdown mirror and staging tree stay in the retained bundle, not in `data/`.
+
+## What `/health` says about the graph that is served
+
+`GET /health` reports three digests, and they mean different things:
+
+| Field | What it is a digest of | Moves when |
+|---|---|---|
+| `generation.content_digest` | the artefact files of the whole bundle, as the build recorded them (`serving_bundle.identity.content_digest` is the one this process computed over the bytes it read) | any artefact byte changes |
+| `generation.ontology_digest` (the tail of `graph.version_iri`) | the asserted graph the producer emitted, in the producer's own canonical form | the pages, the vocabulary or the emitter change the ontology |
+| `graph.served_graph_digest` | the statements the graph store actually loaded: `sha256:<hex>` over one N-Triples line per statement, in parse order per file (`ontology.ttl`, then `ontology-inferred.ttl`), with blank nodes renamed `_:b0`, `_:b1`, ... by first appearance in the file and with every left-out statement excluded | the loaded statements change, including when a statement is left out |
+
+The served digest never equals either bundle digest, even when nothing is left out: they are
+different digests of different things, and the producer records no digest of the loaded
+statements. It is stable for identical input bytes (blank-node labels from the parser, which vary
+from load to load, are not part of it), so two nodes that load the same bundle report the same
+value, and a node that left a statement out reports a different one from a node that did not.
+Re-serialising the same graph differently gives a different digest: it is a digest of the input as
+parsed, not of a canonical form of the graph.
+
+A graph store loads a bundle's Turtle in one of three ways:
+
+- **Whole.** `graph.rejected_statements` is `0` and `generation.partial` is `false`.
+- **Refused.** A statement with an invalid IRI or language tag refuses the whole graph unless it is
+  on the short allowlist below. That covers an invalid subject, predicate or datatype IRI (on any
+  predicate), a blank-node subject, and an invalid object of any predicate not on the list:
+  `skos:broader`, `vc:isPartOf`, `vc:hasPart`, `prov:wasDerivedFrom`, the `rdf:`, `rdfs:` and `owl:`
+  terms, the deprecation and status predicates, and a predicate in a namespace nobody has met.
+  `graph.available` is `false` and `graph.error` names the statement and why, and SPARQL and label
+  search fall back. A promotion refuses the bundle.
+- **In part.** A statement whose predicate is on the allowlist (`DROPPABLE_OBJECT_PREDICATES` in
+  `loom-graph-oxigraph`: today `dcterms:source` alone, the one predicate the real bundle needs), whose
+  subject is a named node and whose object is the invalid term (such as an unencoded `[` in a
+  `dc:source` URL), and an `owl:Axiom` annotation of such a property whose `owl:annotatedTarget` is
+  that IRI and whose other statements are citation detail (`vc:sourceLocator`, `vc:sourceRel`,
+  `vc:sourceAt`; left out as a unit), are left out, up to 64. Then
+  `graph.rejected_statements` is the exact count, `graph.rejected` its first eight, `graph.partial`
+  and `generation.partial` are `true`, and the MCP manifest's `degraded` list names `graph-partial`.
+  The bundle digests still name the whole bundle.
+
+The promotion log line (`promote_generation`) carries `rejected_count`, every left-out statement as
+`rejected_statements` (file, subject, predicate, object, reason) and `served_graph_digest`; all
+three are absent when nothing was left out.
+
+## What `/health` says about the producer, and when ontomark releases
+
+`GET /health` reports `producer`: the ontomark CLI release the nightly builds with
+(`ontomark_release`, from `deploy/ontomark-release.env`), the `ontomark-compile` crate the
+workspace pins (`ontomark_compile`), the sha256 of the vendored adversarial fixture's `SHA256SUMS`
+(`adversarial_fixture_manifest_sha256`), and `private_name_conformance_active`: whether
+`tests/ontomark_adversarial_bundle.rs` `no_read_path_exports_a_private_name` runs for that pin.
+While it does not, `producer.warning` says why and the service logs the same warning at start-up.
+That test holds these values to the test file and the workspace manifest
+(`health_reports_the_pinned_producer_and_whether_the_private_name_test_runs`), so they cannot
+drift from what is tested.
+
+Today (pin `v0.16.0`) the test is **not** active: 0.16.0 publishes a source `locator` naming a
+private page as written (`vc:sourceLocator`), so the Loom serves that text, and the vendored fixture
+is an early copy (`SHA256SUMS` sha256 `cf8dba8c…112f`), from before ontomark's fail-closed
+visibility ruling.
+
+### When ontomark releases (checklist)
+
+At the first ontomark release after 0.16.0 (the
+fail-closed visibility rule, the staged-frontmatter redaction, the identity-IRI refusal and the
+strict Turtle check), in one change:
+
+1. Pin it: `deploy/ontomark-release.env` (tag, asset sha256), and the workspace
+   `ontomark-compile` (and `ontomark-profile-estate`) in `Cargo.toml`; update
+   `loom_facade::producer::ONTOMARK_COMPILE_PIN`.
+2. Re-vendor the fixture: copy ontomark's `conformance/adversarial/` from that release tag over
+   `crates/loom-facade/tests/fixtures/ontomark-adversarial/`, check it with
+   `sha256sum --check --strict SHA256SUMS`, and confirm `sha256sum SHA256SUMS` is the release's
+   digest. Set `producer::VENDORED_ADVERSARIAL_MANIFEST_SHA256` to it.
+   The released bundle is contract 3, under which free text is published as written: review what
+   the Loom's test reads from `never_exported` before you rely on it.
+3. Remove the `#[ignore]` from `no_read_path_exports_a_private_name` and set
+   `producer::PRIVATE_NAME_CONFORMANCE_ACTIVE` to `true`; the health test fails until both move.
+4. Run `cargo test -p loom-facade --test ontomark_adversarial_bundle`; every test must pass with
+   none ignored. Then rebuild and redeploy: `/health` should show
+   `producer.private_name_conformance_active: true` and no `producer.warning`.
 
 ## Start-up fallback
 

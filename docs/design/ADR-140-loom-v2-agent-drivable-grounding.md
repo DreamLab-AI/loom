@@ -1,3 +1,20 @@
+---
+id: ADR-140
+# decision_status: per the owner ruling of 2026-12-20 (end of record); the `Status:` line below is the original text.
+decision_status: accepted
+implementation_status: partial
+activation_status: live
+evidence_class: source+test+runtime
+acceptance_boundary: P0 and the 12-13 subset, by source and tests at the verified commit; the running node was last observed on 2026-10-13 and was not re-observed since
+verified_commit: 7350f79ca6f12aa4619b9114796c1a92ec48f5d9
+verified_paths:
+  - crates/loom-mcp/src/schema.rs
+  - crates/loom-facade/src/routes/mod.rs
+  - crates/loom-facade/tests/adr140_mcp_plane.rs
+  - tools/grounded-task
+superseded_by: [ADR-142]
+---
+
 # ADR-140 — Loom v2: the grounding plane becomes agent-drivable, and the canonical unit gains data grounding
 
 Status: Proposed · 2026-09-22 · Extends ADR-135 (node boundary, model-is-a-URL), ADR-136 (tooling
@@ -676,3 +693,27 @@ and the proposed status of the broader ADR unchanged.
 This approach avoids a second ontology store and arbitrary model-generated
 execution. A remote probe would require its own authorisation and visibility
 checks before it could read any private material.
+
+## Re-verification — 2026-12-20 (estate audit; decision status unchanged)
+
+Checked against loom `main` at `7350f79`. Built, by file:
+
+- Phase P0, the `/mcp` plane: route `crates/loom-facade/src/routes/mod.rs:73`; tool contract `crates/loom-mcp/src/schema.rs:51-127` (`loom.manifest`, `loom.browse`, `loom.resolve`, `loom.sparql`, `loom.neighbours`, `loom.paths`); tests `crates/loom-facade/tests/adr140_mcp_plane.rs`. Landed in `1a6a470` (2026-09-22). Since 18 December, SPARQL on this plane runs under a deadline, a slot cap and a shape guard (`6888e14`).
+- The 2026-12-13 amendment, a bounded subset of D4–D5: `tools/grounded-task/` (its own Cargo workspace; `src/main.rs`, tests `tools/grounded-task/tests/tasks.rs`), landed in `c886336`.
+- D3 (re-point `ontology-bridge`) is overtaken, as the 2026-10-02 disposition says: that bridge was retired with Agentbox.
+- Phases P2 to P4 (data grounding in the façade, exposure evolution, governed content evolution) have no code.
+
+Header fields set by this note: implementation `partial` (P0 and the 12-13 subset). Activation is `live` for P0 only, on this record's last runtime observation (2026-10-13 note: "P0 is in service"). It was not re-observed: on 2026-12-20 the Loom's `/health` could not be reached from the audit workspace, which is unknown, not down.
+
+Ruling proposed for the owner (estate decision census, 20 December 2026): accept the built parts (P0 `/mcp` and the grounded-task subset), and supersede the remainder by ADR-142. The decision status above is the owner's to change.
+
+**Runtime note — 2026-12-20.** This record names Agentbox as the consumer of the `/mcp` plane (the `ontology-bridge`, the `ontology-augment` skill under agentbox ADR-2140). Agentbox is retired, and Stratum replaced it as the estate's agent runtime. In Stratum the counterpart is the gateway's MCP route `loom-tools` (`stratum` `deploy/gcpu/loom-routes.toml:31-41` at `1cef320`, proxied by `crates/stratum-gateway/src/server/mcp.rs`). It exposes `loom.manifest`, `browse`, `resolve`, `neighbours` and `paths` to members' agents on `POST /mcp/loom-tools`, with its own caller token when the Loom's tokens are on. It leaves `loom.sparql` out because the Loom then had no query deadline, a reason `6888e14` has since removed; re-admitting it is a Stratum decision.
+
+## Owner ruling (2026-12-20)
+
+The owner accepted the built parts of this record and superseded the remainder by ADR-142, as the 2026-12-20 re-verification proposed. Section mapping:
+
+- **Accepted (built):** D1 and D2 as delivered by phase P0, the `/mcp` agentic plane on the same gate and generation as the HTTP plane: `crates/loom-facade/src/routes/mod.rs` (`/mcp`), `crates/loom-mcp/src/schema.rs` (`loom.manifest`, `loom.browse`, `loom.resolve`, `loom.sparql`, `loom.neighbours`, `loom.paths`), tests `crates/loom-facade/tests/adr140_mcp_plane.rs`; landed in `1a6a470` (2026-09-22). And the bounded subset of D4 and D5 in the 2026-12-13 amendment: `tools/grounded-task/`, landed in `c886336`.
+- **Superseded by ADR-142:** everything else: D3 (re-pointing `ontology-bridge`, already overtaken when Agentbox retired), the rest of D4 and D5, D6, D7 and D8, and phases P2 to P4. ADR-142 now carries the contract between this repository and the ontology it serves.
+
+Header: `decision_status: accepted`, `superseded_by: [ADR-142]`. The estate's status contract (VisionFlow `docs/architecture/adr-status-contract.md`) has no rule for the header of a record whose decisions have different outcomes, so the header takes the most conservative status that is true of every decision. Every decision here now has an outcome, and the accepted part is in force, so `accepted` is the header that is true of it; the supersession is partial, and this mapping is its section-level record, as the contract requires of a partial amendment. Implementation and activation are unchanged. ADR-142 itself is still `proposed`, so the superseded scope has a successor that is not yet adopted.

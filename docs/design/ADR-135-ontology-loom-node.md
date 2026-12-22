@@ -1,3 +1,19 @@
+---
+id: ADR-135
+# decision_status: per the owner ruling of 2026-12-20 (end of record); the `Status:` line below is the original text.
+decision_status: proposed
+implementation_status: partial
+activation_status: live
+evidence_class: source+test+runtime
+acceptance_boundary: the node boundary and generation discipline only; last observed running on 2026-10-02, not re-observed on 2026-12-20
+verified_commit: 7350f79ca6f12aa4619b9114796c1a92ec48f5d9
+verified_paths:
+  - crates/loom-facade/src/routes/mod.rs
+  - crates/loom-facade/src/mirror.rs
+  - crates/loom-facade/src/promote.rs
+  - crates/loom-backend-openai
+---
+
 # ADR-135 — Adopt the Ontology Loom node + deferred distillation job pattern
 
 **Status:** Proposed (direct-to-target end state; Phase-1 workstreams WS-A/B/C/D/E/G/J, Phase-2 WS-F/H/I)
@@ -577,3 +593,35 @@ Decision status unchanged. This records implementation against the closeout exte
 - **Priority:** P2 — next cycle (reopens on the PRD-028 pilot's answer; planning-cycle §3 gates PRD-025 to 027 investment on it)
 - **Why:** The node boundary and the model-swap door are live. `http://192.168.2.132:8084/health` answered `facet: loom-facade` with a reachable backend on 2026-10-02, and agentbox ADR-2023 and ADR-2084 (both accepted) bind consumers to that door. Much of the text is overtaken by later records. ADR-137 (accepted) replaced D1's stdlib-Python artefact. ADR-136 D6 resolved D3's open reasoner choice. ADR-141 and VisionFlow ADR-2013 (accepted) moved corpus-lifecycle authority (D2) from `jjohare/logseq` to `vault build`. D4's deferred distillation loop (jobd, `urn:agentbox:job:` URNs) has no implementation in agentbox or in loom `crates/`. Whether host VisionClaw retired CLEAR+INSERT under D2.3 is unverified. Verified against loom `main` at `8c618fa`.
 - **Next:** After the pilot, split the record. Accept the boundary, door and generation discipline that are now built, and carry D4 distillation with PRD-025 or retire it.
+
+## Re-verification — 2026-12-20 (estate audit; decision status unchanged)
+
+Checked against loom `main` at `7350f79`.
+
+**Built.**
+- The node boundary and model-swap door (D1, as re-platformed by ADR-137, accepted): the Rust façade `crates/loom-facade`, model backend `crates/loom-backend-openai`, routes `crates/loom-facade/src/routes/mod.rs`.
+- Generation discipline (D2.1): `visionGraph@<sha>` generations, atomic promotion and validation in `crates/loom-facade/src/mirror.rs:28` and `crates/loom-facade/src/promote.rs:260` (ADR-141).
+- D3's open reasoner choice was resolved by ADR-136 D6.
+- D7 in part: signed governance decisions are verified on `/loom/attest` with a k256 BIP-340 verifier (`crates/loom-facade/src/routes/decision_event.rs:229-319`), and caller tokens are opt-in (`docs/auth-and-signed-attest.md`).
+
+**Not built.** D4 (the deferred distillation job: job URNs, `jobd`, the result envelope) and D5 (delivery through RuVector payloads and CAS bead close). There is no `/loom/v1/distill` route in `crates/`.
+
+**Header fields set by this note.** Implementation `partial`. Activation is `live` for the node boundary and generation discipline only, on this record's last runtime observation (2026-10-02 disposition), not on a new one. On 2026-12-20 the Loom's `/health` could not be reached from the audit workspace, which is unknown, not down.
+
+**Rulings proposed for the owner** (estate decision census, 20 December 2026):
+- Reject D4 and D5. They rest on Agentbox components that no longer exist (below).
+- Keep D7's writer policy parked on the owner's writer decision.
+- Accept the boundary, door and generation discipline already built, as this record's 2026-10-02 "Next" proposed.
+
+**Runtime note — 2026-12-20.** D4 and D5 name Agentbox as their runtime: job URNs minted through agentbox `uris.js` (agentbox ADR-013 §6, `urn:agentbox:job:…`), the HP `jobd` pull-worker paired with Agentbox beads, the Agentbox `ontology-retrieval` brain and the `urn:agentbox:graph:provenance` graph. Agentbox is retired, and Stratum (its repository at `1cef320`) replaced it as the estate's agent runtime. Stratum has nothing that plays these parts: no URN-kind registry like `uris.js`, and no job daemon that pulls Loom work. Its `stratum-controller` work scheduler runs installations and periods, not distillation jobs. The part of Agentbox that consumed the Loom is now Stratum's gateway, which proxies the Loom's model route and its `/mcp` tools to members (`deploy/gcpu/loom-routes.toml`, routes `loom` and `loom-tools`).
+
+## Owner ruling (2026-12-20)
+
+The owner followed the rulings the estate decision census proposed (re-verification note above). Outcome by decision:
+
+- **D4** (the deferred distillation job: job URNs, `jobd`, the result envelope): **rejected**. It depends on Agentbox's `uris.js` URN-kind registry and the HP `jobd` pull-worker paired with Agentbox beads; Stratum, which replaced Agentbox, has neither.
+- **D5** (delivery through RuVector payloads and CAS bead close): **rejected**, for the same reason.
+- **D7** (verify signatures where trust is consumed): stays **parked**, with the trigger this record already gives it: the owner's writer-policy decision. The part already built (signed decisions on `/loom/attest`, opt-in caller tokens) is unaffected.
+- Every other decision: unchanged by this ruling.
+
+Header: `decision_status` stays `proposed`. The estate's status contract (VisionFlow `docs/architecture/adr-status-contract.md`) has no rule for the header of a record whose decisions have different outcomes, so the header takes the most conservative status that is true of every decision: D1 to D3, D6 and D7 are not ruled, and a rejection of two decisions does not reject the record. Implementation and activation are unchanged (D4 and D5 were never built, so the rejection leaves no residue to remove).

@@ -17,8 +17,10 @@ Profile B uses the sovereign `http://systemone:8097/v1/systemone` sidecar on
 `visionclaw_network`. Profile A runs on a separate host: set `LOOM_JEV_ENDPOINT`
 to a sovereign endpoint reachable from that host before recreating the service.
 An unset Profile A endpoint yields the existing fallback, not working inference.
-The Agentbox sidecar currently publishes only to its host's loopback, so its
-Docker name and loopback URL are not usable from the Profile A host.
+That sidecar was run by Agentbox, which is retired (Stratum replaced it as the
+agent runtime in December 2026). Agentbox published it only to its host's
+loopback, so the Docker name and loopback URL were never usable from the
+Profile A host. Where a `systemone` endpoint runs now is not recorded here.
 
 No cloud override is enabled. The intent gate remains annotation-only until a
 labelled evaluation establishes `LOOM_JEV_GATE_MIN_CONFIDENCE`; rank and support
@@ -52,7 +54,7 @@ design/RUST-ARCHITECTURE.md  the buildable blueprint (crates, ports, fusion, dep
 design/ddd-ontology-loom-context.md  bounded context + THE PRIZE (source-of-record)
 design/LOOM-POSITIONING.md  product framing, the multivariate bar
 design/ONTOLOGY-LOOM-PIPELINE.md  generation-identity contract the mirror consumes (amended 2026-09-22: the two commit-marker shapes, local wasDerivedFrom)
-design/agentbox-ADR-051-*  harness-side client (de-vendored stub → canonical in agentbox)
+design/agentbox-ADR-051-*  harness-side client (de-vendored stub; canonical copy is in the retired, now private, agentbox)
 design/DOC-REENGINEERING-PLAN.md  the plan this doc set was re-engineered against  [executed]
 ```
 
@@ -63,7 +65,9 @@ design/DOC-REENGINEERING-PLAN.md  the plan this doc set was re-engineered agains
 ## OPERATIONS
 
 ```
-QWEN3.8-CONNECTION.md .... the model behind the façade today (Qwen3.8-27B on :8085)
+QWEN3.8-CONNECTION.md .... model connection guide. Default profile Hemmingway-1.5 (a Qwen3.8-27B
+                          finetune) on :8085, CC-BY-NC-4.0, non-commercial; Qwen4 overrides are
+                          Apache-2.0 (../deploy/model-swap.sh, ../deploy/compose.model-*.yml)
 REMOTE-CLIENT-SETUP.md ... connect a LAN machine (Profile A/B endpoints)
 published-generation-reload.md  verify-then-reload a promoted bundle; the timer's precondition + enable commands
 ../tools/ingest/README.md  ontology-corpus ingestion (build/off-turn write channel) + HNSW law
@@ -101,7 +105,7 @@ research/report.md, report-gemini-3.7-flash.md ... per-run uplift reports (froze
 ## EXTERNAL (canonical elsewhere — we link, never copy)
 
 ```
-agentbox ADR-051 ....... harness-side loom client + deferred distillation
+agentbox ADR-051 ....... harness-side loom client + deferred distillation (Agentbox retired, repository private)
 VisionClaw ADR-099 ..... Whelk-rs EL reasoner (build-time authority)
 VisionClaw ADR-090 ..... hexagonal acyclic crate ring (the modularisation law)
 VisionClaw ADR-135/136/137  the Loom design capstone (mirrored into design/ here)

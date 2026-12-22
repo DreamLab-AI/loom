@@ -206,8 +206,8 @@ graph TD
       XI["Xinference bge-small-en-v1.5/384"]
     end
 
-    subgraph AB["agentbox (DOWNSTREAM — Loom client, ADR-051)"]
-      CLIENT["one-brain PUSH/PULL + distill MCP tools + email gateway"]
+    subgraph AB["Stratum (DOWNSTREAM — Loom client; replaced agentbox)"]
+      CLIENT["gateway: model route + read-only /mcp corpus tools"]
     end
 
     GH -->|sync + parse: CONFORMIST to vault-build generation| CU
@@ -281,7 +281,7 @@ The wiring is **default-OFF and benchmark-gated.** The standing regression guard
 ### 6.7 Conformist to the vault build's Generation; Upstream/Downstream to agentbox and VisionClaw
 
 - **Conformist to the vault build's Generation** (`visionGraph@<sha>`, ADR-141). The Loom does not negotiate the corpus schema; it consumes the Generation the canonical builder emits (`{commitSha, buildId, artifacts…}`, ADR-135 D2.1) and conforms to it. The Loom is a **serving mirror, not a builder** — it holds no authority to reshape the corpus. (This is the relationship that makes dropping the vendored `app/pipeline/*` correct, not lossy: the builder is upstream and canonical.)
-- **Downstream: agentbox is a Loom client (ADR-051).** agentbox binds the `/v1` façade — the one-brain PUSH/PULL retrieval, the deferred-distillation MCP tools, and the email gateway (`REASONER_BASE_URL = http://loom:8080/v1`). agentbox conforms to the façade contract; the model swaps behind it with zero agentbox change. The Rust rev does not alter the wire shape agentbox binds — the façade endpoints and their semantics are preserved (that is the point of keeping `loom-facade` a thin composition root).
+- **Downstream: Stratum is a Loom client.** Its gateway gives members' agents the model route and the read-only `/mcp` corpus tools. The earlier client, agentbox (ADR-051), is retired; the rest of this item describes it as it was. agentbox binds the `/v1` façade — the one-brain PUSH/PULL retrieval, the deferred-distillation MCP tools, and the email gateway (`REASONER_BASE_URL = http://loom:8080/v1`). agentbox conforms to the façade contract; the model swaps behind it with zero agentbox change. The Rust rev does not alter the wire shape agentbox binds — the façade endpoints and their semantics are preserved (that is the point of keeping `loom-facade` a thin composition root).
 - **Upstream: VisionClaw is the reasoner side (Whelk-rs, ADR-099; generation consumer, ADR-135 D2.3).** VisionClaw supplies the build-time closure and consumes published Generations by atomic load (shadow-graph swap, not CLEAR+INSERT). The Rust Loom's obligation to VisionClaw is unchanged: emit atomic, sha-verified Generations; never a mixed build.
 
 ## 7. Aggregates and invariants (consolidated, crate-mapped)

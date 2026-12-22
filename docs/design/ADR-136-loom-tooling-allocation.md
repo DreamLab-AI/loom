@@ -1,3 +1,21 @@
+---
+id: ADR-136
+# decision_status: per the owner ruling of 2026-12-20 (end of record); the `Status:` line below is the original text.
+decision_status: proposed
+implementation_status: partial
+activation_status: live
+evidence_class: source+test+runtime
+acceptance_boundary: D1, D2 and D6 live and D5 built, D3 wired but off; last observed running on 2026-10-02, not re-observed on 2026-12-20
+verified_commit: 7350f79ca6f12aa4619b9114796c1a92ec48f5d9
+verified_paths:
+  - crates/loom-domain/src/model.rs
+  - crates/loom-graph-oxigraph/src/lib.rs
+  - crates/loom-attest-proofgate
+  - crates/loom-vector-ruvector
+  - crates/loom-facade/src/config.rs
+  - Cargo.toml
+---
+
 # ADR-136 — Loom tooling allocation: RuVector behind the markdown, pyoxigraph stays, gate re-platformed, mesh deferred
 
 **Status:** Proposed (direct-to-target; extends and partially supersedes keystone ADR-135)
@@ -250,3 +268,29 @@ Decision status unchanged. Recorded against the closeout extension's acceptance 
 - **Priority:** P2 — next cycle (reopens on the PRD-028 pilot's answer, which decides whether structured-path tooling earns further investment)
 - **Why:** Most allocations shipped in the Rust workspace under ADR-137 (accepted). Build-time Whelk (D6) and ProofGate attestation (D5) appear in `crates/loom-domain/src/ports.rs` and `crates/loom-attest-proofgate/`. HNSW is a gated fallback, default off (`crates/loom-facade/src/config.rs:160`, `semantic_fallback: false`, D3). D2's "keep pyoxigraph" is overtaken by native `oxigraph` (`crates/loom-graph-oxigraph`, ADR-137). D4's single-source build is overtaken by `vault build` (ADR-141). The recall gate behind D3 is still red (PRD-027 AC-5, 0.816 against 0.87), and no benchmark has run since. Whether the live node has the fallback switched on is unverified. Verified against loom `main` at `8c618fa`.
 - **Next:** Ready to accept D1, D2 (as amended by ADR-137), D5 and D6 on the crates cited. Leave D3 and D8 to the pilot and the recall benchmark.
+
+## Re-verification — 2026-12-20 (estate audit; decision status unchanged)
+
+Checked against loom `main` at `7350f79`. The 2026-10-02 disposition proposed accepting D1, D2 (as amended by ADR-137), D5 and D6. Each is still built:
+
+- **D1**, markdown as the canonical unit: `crates/loom-domain/src/model.rs:59` (`CanonicalUnit`), the only type the ports resolve to.
+- **D2**, SPARQL on oxigraph, Cypher rejected: native `oxigraph` in `crates/loom-graph-oxigraph/src/lib.rs:475`, an in-memory store. Since 18 December (`6888e14`) queries run under a deadline and a slot cap.
+- **D5**, gate attestation: `crates/loom-attest-proofgate/src/lib.rs:172` (`ChainedLedger`, the Loom's own `sha2` ledger, per the D5 Erratum A).
+- **D6**, Whelk at build time, no reasoner when serving: `ontomark-compile` is taken with `default-features = false` (workspace `Cargo.toml:62`), guarded by `crates/loom-domain/tests/ontomark_cli_publish_migration.rs:357`.
+- **D3** is wired and off by default (`crates/loom-facade/src/config.rs:202`, `semantic_fallback: false`), with the recall gate still red. **D4** is overtaken by `ontomark build` (ADR-141). **D8** (the mesh) is deferred.
+
+Header fields set by this note: implementation `partial`, because D1, D2, D5 and D6 are built and D3 is wired but off. Activation is `live` for D1, D2 and D6 only. That rests on this record family's last runtime observation (2026-10-02, the Loom answering on `:8084`), not on a new one: on 2026-12-20 the Loom's `/health` could not be reached from the audit workspace, which is unknown, not down.
+
+Ruling proposed for the owner (estate decision census, 20 December 2026; the same as this record's 2026-10-02 "Next"): accept D1, D2, D5 and D6 on the files above, and leave D3 and D8 to the recall benchmark and the PRD-028 pilot.
+
+## Owner ruling (2026-12-20)
+
+The owner accepted the rulings this record's 2026-10-02 disposition and its 2026-12-20 re-verification proposed. Outcome by decision:
+
+- **D1** (the per-IRI markdown block is the canonical unit): **accepted**, on `crates/loom-domain/src/model.rs` (`CanonicalUnit`).
+- **D2** (SPARQL over the reasoned closure; no graph-node), as amended by ADR-137 to native `oxigraph`: **accepted**, on `crates/loom-graph-oxigraph/src/lib.rs`.
+- **D5** (gate mechanics on a chained ledger, predicates local), as corrected by its Erratum A: **accepted**, on `crates/loom-attest-proofgate/src/lib.rs` (`ChainedLedger`).
+- **D6** (Whelk at build time, no reasoner when serving): **accepted**, on the workspace `ontomark-compile` taken with `default-features = false` and its guard `crates/loom-domain/tests/ontomark_cli_publish_migration.rs`.
+- **D3** and **D8**: not ruled; left to the recall benchmark and the PRD-028 pilot, as the record proposed. **D4** (overtaken by ADR-141's consumption of `ontomark build`) and **D7** (the mesh, deferred): not ruled.
+
+Header: `decision_status` stays `proposed`. The estate's status contract (VisionFlow `docs/architecture/adr-status-contract.md`) has no rule for the header of a record whose decisions have different outcomes, so the header takes the most conservative status that is true of every decision: four decisions are accepted, but D3, D4, D7 and D8 have no ruling, and the header may not claim them. The accepted decisions are binding as listed here. Implementation (`partial`) and activation (`live` for D1, D2 and D6, on the last runtime observation) are unchanged.
