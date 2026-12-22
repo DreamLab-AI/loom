@@ -40,6 +40,10 @@
 # installed, or installs it, removes last-failure; one that refuses nothing removes
 # the status.
 #
+# Every run also writes $LOOM_STATE_DIR/bundles/nightly-last-run.json, first as
+# "running" and then with how it ended, so a nightly that stopped running can be told
+# from a corpus with nothing new.
+#
 # Configuration (environment; defaults suit the HP checkout layout):
 #   LOOM_HOME         ~/githubs/loom          checkout holding target/release binaries and deploy/
 #   LOOM_DATA_DIR     $LOOM_HOME/data         the directory the service reads (bind-mounted :ro)
@@ -73,6 +77,29 @@ record_failure() {
         && mv "$STATE_DIR/last-failure.tmp" "$STATE_DIR/last-failure"
 }
 
+# note_run RESULT: when this run started, how it ended, and when the last run that ended
+# well started. RESULT is one of those in crates/loom-facade/src/nightly.rs.
+LAST_RUN="$STATE_DIR/bundles/nightly-last-run.json"
+STARTED_AT="$(date +%s)"
+RESULT=failed
+WORK=""
+note_run() {
+    local ok_at
+    case "$1" in
+        installed | current) ok_at="$STARTED_AT" ;;
+        *) ok_at="$(sed -n -E 's/^\{"started_at":[0-9]+,"result":"[a-z]+","ok_at":([0-9]+)\}$/\1/p' "$LAST_RUN" 2>/dev/null || true)" ;;
+    esac
+    { printf '{"started_at":%s,"result":"%s","ok_at":%s}\n' "$STARTED_AT" "$1" "${ok_at:-null}" >"$LAST_RUN.tmp.$$" \
+        && mv "$LAST_RUN.tmp.$$" "$LAST_RUN"; } || log "could not write $LAST_RUN"
+}
+on_exit() {
+    note_run "$RESULT"
+    [[ -z "$WORK" ]] || rm -rf "$WORK"
+}
+umask 022
+mkdir -p "$STATE_DIR/bundles" "$STATE_DIR/ontomark"
+trap on_exit EXIT
+
 # refuse STEP CODE TEXT: the corpus revision will not be built, and the installed
 # generation stays. TEXT goes to the log and last-failure, on this host. The status the
 # service reads holds only how many runs in a row refused and CODE (one of those in
@@ -80,6 +107,7 @@ record_failure() {
 STATUS="$STATE_DIR/bundles/nightly-status.json"
 refuse() {
     local before
+    RESULT=refused
     record_failure "$1" 1 "$3" || log "could not write $STATE_DIR/last-failure"
     before="$(sed -n -E 's/^\{"refusals":([0-9]{1,6}),"code":"[a-z_]+"\}$/\1/p' "$STATUS" 2>/dev/null || true)"
     { printf '{"refusals":%d,"code":"%s"}\n' "$((10#${before:-0} + 1))" "$2" >"$STATUS.tmp" \
@@ -130,10 +158,9 @@ PIN_MODE="${LOOM_ONTOMARK_PIN:-corpus}"
 PIN_WORKFLOW="${LOOM_PIN_WORKFLOW:-.github/workflows/publish.yml}"
 case "$PIN_MODE" in corpus | local) ;; *) die "LOOM_ONTOMARK_PIN must be corpus or local, not $PIN_MODE" ;; esac
 
-umask 022
-mkdir -p "$STATE_DIR/bundles" "$STATE_DIR/ontomark"
 exec 9>"$STATE_DIR/nightly.lock"
-flock -n 9 || die "another nightly promotion is running"
+flock -n 9 || { RESULT=locked; die "another nightly promotion is running"; }
+note_run running
 
 # 1. What is on the default branch now?
 git -C "$SOURCE_REPO" fetch --quiet --prune origin || die "fetch of $SOURCE_REPO failed"
@@ -145,6 +172,7 @@ WANT="visionGraph@$SHA"
 if INSTALLED="$("$BIN/reload_published_generation" verify --data-dir "$DATA_DIR" 2>/dev/null)" \
     && [[ "$INSTALLED" == *"\"generation\":\"$WANT\""* ]]; then
     rm -f "$STATE_DIR/last-failure" "$STATUS"
+    RESULT=current
     echo "current $WANT"
     exit 0
 fi
@@ -220,7 +248,6 @@ fi
 
 # 4. Build in a private directory, from a clean detached clone at exactly $SHA.
 WORK="$(mktemp -d "$STATE_DIR/bundles/.build-${SHA:0:9}.XXXXXX")"
-trap 'rm -rf "$WORK"' EXIT
 run_step "git clone" "$WORK/clone.err" git clone --quiet --shared --no-checkout "$SOURCE_REPO" "$WORK/src"
 # by full commit hash only, never a branch name
 run_step "git checkout" "$WORK/checkout.err" git -C "$WORK/src" checkout --quiet --detach "$SHA"
@@ -302,6 +329,7 @@ run_step "promote_generation" "$STATE_DIR/.promote.err" "$BIN/promote_generation
     --log "$DATA_DIR/promotions.jsonl" \
     --promoted-by loom-nightly
 
+RESULT=installed
 rm -f "$STATE_DIR/last-failure" "$STATE_DIR/.promote.err"
 
 # 6. Keep the newest $KEEP built bundles (rollback needs them); never the one just installed.
