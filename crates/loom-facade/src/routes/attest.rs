@@ -582,8 +582,8 @@ struct RowFacts {
     cites: Cites,
     /// The event was signed after the deadline the ledger holds for it.
     late: bool,
-    /// The case has an expiry, over a request a listed requester signed, that is
-    /// not the one the decision answers.
+    /// The case has an expiry that counts ([`ExpiryRule`]) and was recorded for
+    /// a request other than the one the decision answers.
     expiry_elsewhere: bool,
 }
 
@@ -1651,8 +1651,6 @@ struct RecordedExpiry {
     /// Its caller and its request's signer are ones this node's present settings
     /// allow ([`ExpiryRule`]).
     entitled: bool,
-    /// Its request's signer is on the list of requesters.
-    listed: bool,
 }
 
 /// Which recorded expiries count: the settings of the running node, applied to
@@ -1682,7 +1680,6 @@ impl<'a> ExpiryRule<'a> {
                 .and_then(|t| t.parse().ok().or_else(|| proposal::forum_instant(t))),
             entitled: self.callers.is_some_and(|names| names.allows(caller))
                 && self.requesters.admits(signer),
-            listed: self.requesters.lists(signer),
         }
     }
 }
@@ -1873,10 +1870,7 @@ impl CaseRecords {
             late,
             expiry_elsewhere: self.0.get(&row.case).is_some_and(|record| {
                 record.expiries.iter().any(|e| {
-                    e.entitled
-                        && e.listed
-                        && e.request.is_some()
-                        && e.request.as_deref() != cites.request()
+                    e.entitled && e.request.is_some() && e.request.as_deref() != cites.request()
                 })
             }),
             cites,

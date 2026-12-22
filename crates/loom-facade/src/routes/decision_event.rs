@@ -271,16 +271,14 @@ pub enum RequesterPolicy {
 }
 
 impl RequesterPolicy {
-    /// Whether the key written as `hex` is on the list. `false` without one.
-    #[must_use]
-    pub fn lists(&self, hex: &str) -> bool {
-        matches!(self, Self::Listed(set) if set.contains_hex(hex))
-    }
-
     /// Whether a request signed by the key written as `hex` may be recorded.
     #[must_use]
     pub fn admits(&self, hex: &str) -> bool {
-        matches!(self, Self::Unset | Self::AnyKeyForDevelopment) || self.lists(hex)
+        match self {
+            Self::Unset | Self::AnyKeyForDevelopment => true,
+            Self::Listed(set) => set.contains_hex(hex),
+            Self::Unloaded => false,
+        }
     }
 }
 
