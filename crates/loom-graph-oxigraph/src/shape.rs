@@ -7,7 +7,12 @@
 //! answers a query that was run and seen to outlast its cancellation or to
 //! exhaust memory.
 //!
-//! WHAT. Seven rules, all `LoomError::BadQuery` when broken.
+//! WHAT. Seven rules, all `LoomError::BadQuery` when broken, after one that is
+//! not about cost: no `SERVICE`, anywhere in the query. The Loom answers from its
+//! own store and sends no query to an address a caller names. The keyword scan in
+//! the crate root refuses the plain spellings early, but it cannot tell
+//! `SERVICE:x { }` (a call to a prefixed address) from a prefix label; the parsed
+//! query has one spelling.
 //!
 //! 1. Cross width ([`MAX_CROSS_WIDTH`]). A join of pattern groups that share
 //!    no variable is evaluated by collecting one side in memory and
@@ -140,14 +145,19 @@ pub fn check(query: &str) -> Result<(), LoomError> {
     let parsed = parse(query)?;
     let pattern = root(&parsed);
 
-    let (mut patterns, mut closed_sequence) = (0, false);
-    survey(pattern, &mut patterns, &mut closed_sequence);
+    let survey = Survey::of(pattern);
+    if survey.service {
+        return Err(LoomError::BadQuery(
+            "SERVICE is not served: the Loom answers from its own store only".to_owned(),
+        ));
+    }
+    let patterns = survey.patterns;
     if patterns > MAX_PATTERNS {
         return Err(LoomError::BadQuery(format!(
             "the query holds {patterns} patterns and operators; at most {MAX_PATTERNS} are served"
         )));
     }
-    if closed_sequence {
+    if survey.closed_sequence {
         return Err(LoomError::BadQuery(
             "a property path repeats a sequence (such as (p/q)+ or (p/q)*);              only a predicate, an inverse or alternatives of them may be repeated"
                 .to_owned(),
@@ -666,26 +676,48 @@ fn exists_patterns<'a>(expression: &'a Expression, out: &mut Vec<&'a GraphPatter
     }
 }
 
-// -- rules 4 and 5: pattern count and path closures ---------------------------
+// -- SERVICE, and rules 4 and 5: pattern count and path closures --------------
 
-/// Count the patterns and operators in a query, and note a sequence inside a
-/// path closure.
-fn survey(pattern: &GraphPattern, patterns: &mut usize, closed_sequence: &mut bool) {
-    match pattern {
-        GraphPattern::Bgp { patterns: triples } => *patterns += triples.len(),
-        GraphPattern::Path { path, .. } => {
-            *patterns += 1;
-            *closed_sequence |= repeats_a_sequence(path, false);
+/// What one walk over every pattern of a query finds, those inside `EXISTS`
+/// included.
+#[derive(Default)]
+struct Survey {
+    /// How many patterns and operators there are.
+    patterns: usize,
+    /// Whether a path closure repeats a sequence.
+    closed_sequence: bool,
+    /// Whether there is a `SERVICE`.
+    service: bool,
+}
+
+impl Survey {
+    fn of(pattern: &GraphPattern) -> Self {
+        let mut survey = Self::default();
+        survey.visit(pattern);
+        survey
+    }
+
+    fn visit(&mut self, pattern: &GraphPattern) {
+        match pattern {
+            GraphPattern::Bgp { patterns: triples } => self.patterns += triples.len(),
+            GraphPattern::Path { path, .. } => {
+                self.patterns += 1;
+                self.closed_sequence |= repeats_a_sequence(path, false);
+            }
+            GraphPattern::Service { .. } => {
+                self.patterns += 1;
+                self.service = true;
+            }
+            _ => self.patterns += 1,
         }
-        _ => *patterns += 1,
-    }
-    let (inner, expressions) = parts(pattern);
-    let mut held = Vec::new();
-    for e in expressions {
-        exists_patterns(e, &mut held);
-    }
-    for p in inner.into_iter().chain(held) {
-        survey(p, patterns, closed_sequence);
+        let (inner, expressions) = parts(pattern);
+        let mut held = Vec::new();
+        for e in expressions {
+            exists_patterns(e, &mut held);
+        }
+        for p in inner.into_iter().chain(held) {
+            self.visit(p);
+        }
     }
 }
 
@@ -1114,6 +1146,77 @@ mod tests {
 
     fn served(q: &str) {
         check(&format!("{PREFIX}{q}")).unwrap_or_else(|e| panic!("refused {q}: {e}"));
+    }
+
+    /// Whether the parser reads a `SERVICE` in `query`, found in the printed
+    /// algebra, which has one spelling for it, independently of the guard's walk.
+    fn parses_to_a_service(query: &str) -> bool {
+        let parsed = parse(query).unwrap_or_else(|e| panic!("{query}: {e}"));
+        parsed.to_sse().contains("(service ")
+    }
+
+    #[test]
+    fn service_is_refused_in_every_spelling_the_parser_accepts() {
+        let prologue = "PREFIX : <http://e.org/> PREFIX x: <http://x.org/> \
+                        PREFIX ex: <http://example.org/> ";
+        let group = "{ ?s ?p ?o }";
+        for call in [
+            // A prefixed address straight after the keyword reads as a prefix
+            // label to a scan for words: this is the spelling that got through.
+            format!("SERVICE:x {group}"),
+            format!("SERVICE: {group}"),
+            format!("SERVICE :x {group}"),
+            format!("SERVICE x:sparql {group}"),
+            format!("SERVICE<http://x.org/sparql>{group}"),
+            format!("service <http://x.org/sparql> {group}"),
+            format!("SeRvIcE\t\n:x{group}"),
+            format!("SERVICE#comment\n:x {group}"),
+            format!("SERVICE # {{ \n <http://x.org/#a> {group}"),
+            format!("SERVICE SILENT :x {group}"),
+            format!("SERVICE SILENT:x {group}"),
+            format!("SERVICE silent#c\n<http://x.org/> {group}"),
+            format!("SERVICE ?endpoint {group}"),
+            format!("SERVICE $endpoint {group}"),
+            "SERVICE:x {}".to_owned(),
+        ] {
+            for query in [
+                format!("SELECT * {{ {call} }}"),
+                format!("ASK {{ ?a ex:p ?b . {call} }}"),
+                format!("CONSTRUCT {{ ?s ?p ?o }} WHERE {{ {call} }}"),
+                format!("DESCRIBE ?s {{ {call} }}"),
+                format!("SELECT * {{ ?s ex:p ?b OPTIONAL {{ {call} }} }}"),
+                format!("SELECT * {{ {{ SELECT * {{ {call} }} LIMIT 1 }} }}"),
+                format!("SELECT * {{ {{ ?s ex:p ?o }} UNION {{ {call} }} }}"),
+                format!("SELECT * {{ ?s ex:p ?o MINUS {{ {call} }} }}"),
+                format!("SELECT * {{ GRAPH ?g {{ {call} }} }}"),
+                format!("SELECT * {{ ?s ex:p ?o FILTER EXISTS {{ {call} }} }}"),
+                format!("SELECT * {{ ?s ex:p ?o FILTER(1 < 2 && NOT EXISTS {{ {call} }}) }}"),
+                format!("SELECT * {{ ?s ex:p ?o BIND(EXISTS {{ {call} }} AS ?e) }}"),
+                format!("SELECT ?s {{ ?s ex:p ?o }} ORDER BY EXISTS {{ {call} }}"),
+                format!("SELECT (COUNT(EXISTS {{ {call} }}) AS ?n) {{ ?s ex:p ?o }}"),
+                format!("SELECT * {{ SERVICE :outer {{ {call} }} }}"),
+            ] {
+                let query = format!("{prologue}{query}");
+                assert!(parses_to_a_service(&query), "no SERVICE in: {query}");
+                let err = check(&query).expect_err(&query);
+                assert!(
+                    matches!(&err, LoomError::BadQuery(m) if m.contains("SERVICE")),
+                    "refused for something else ({err:?}): {query}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_spelt_like_service_is_served() {
+        for query in [
+            "PREFIX SERVICE: <http://e.org/> SELECT * { ?s SERVICE:x ?o }",
+            "PREFIX c: <http://e.org/> SELECT ?service { ?service a c:Service }",
+            "SELECT * { ?s <http://e.org/SERVICE:x> \"SERVICE:x {}\" } # SERVICE:x {}",
+        ] {
+            assert!(!parses_to_a_service(query), "{query}");
+            check(query).unwrap_or_else(|e| panic!("refused {query}: {e}"));
+        }
     }
 
     #[test]

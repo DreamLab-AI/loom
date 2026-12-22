@@ -826,7 +826,11 @@ fn treatment(quad: &Quad, position: Position) -> Result<Treatment, String> {
 struct AxiomNode {
     /// Indices of every statement whose subject is the node.
     statements: Vec<usize>,
+    /// Whether one of its types is `owl:Axiom`, and another type, if any.
     is_axiom: bool,
+    other_type: Option<String>,
+    /// How many `owl:annotatedTarget` values there are.
+    targets: usize,
     /// The `owl:annotatedProperty` values: `Some(iri)` for a named node.
     properties: Vec<Option<String>>,
     /// How many `owl:annotatedSource` values are named nodes, and how many
@@ -843,13 +847,18 @@ struct AxiomNode {
 /// axiom annotation that may be left out as a unit; otherwise the index of its
 /// `owl:annotatedTarget` statement and why the graph must be refused.
 ///
-/// A closure is a unit only when the node is an `owl:Axiom` with exactly one
-/// `owl:annotatedProperty` that is a named IRI on
-/// [`DROPPABLE_OBJECT_PREDICATES`], exactly one named `owl:annotatedSource`,
-/// nothing else refers to it, and every other statement of its own is citation
+/// A closure is a unit only when the node is an `owl:Axiom` and has no other
+/// type, with exactly one `owl:annotatedProperty` that is a named IRI on
+/// [`DROPPABLE_OBJECT_PREDICATES`], exactly one named `owl:annotatedSource` and
+/// exactly one `owl:annotatedTarget`, nothing else refers to it, and every other statement of its own is citation
 /// detail ([`CITATION_DETAIL_PREDICATES`]). The rest of the annotation (a
 /// locator, a relation) goes with the target, so a part of an annotation is
 /// never served alone.
+///
+/// A second type refuses the graph rather than going with the annotation: it
+/// says the node is something else as well, and dropping it would drop a
+/// statement about that. So does a second target: a good value beside the bad one
+/// would go with it.
 fn axiom_closure(
     quads: &[Quad],
     heads: &HashMap<BlankNode, String>,
@@ -873,8 +882,9 @@ fn axiom_closure(
         node.statements.push(index);
         let predicate = quad.predicate.as_str();
         if predicate == rdf::TYPE.as_str() {
-            if matches!(&quad.object, Term::NamedNode(n) if n.as_str() == OWL_AXIOM) {
-                node.is_axiom = true;
+            match &quad.object {
+                Term::NamedNode(n) if n.as_str() == OWL_AXIOM => node.is_axiom = true,
+                other => node.other_type = Some(other.to_string()),
             }
         } else if predicate == OWL_ANNOTATED_PROPERTY {
             node.properties.push(match &quad.object {
@@ -886,9 +896,9 @@ fn axiom_closure(
             if matches!(quad.object, Term::NamedNode(_)) {
                 node.named_sources += 1;
             }
-        } else if predicate != OWL_ANNOTATED_TARGET
-            && !CITATION_DETAIL_PREDICATES.contains(&predicate)
-        {
+        } else if predicate == OWL_ANNOTATED_TARGET {
+            node.targets += 1;
+        } else if !CITATION_DETAIL_PREDICATES.contains(&predicate) {
             node.foreign = Some(predicate.to_owned());
         }
     }
@@ -902,6 +912,11 @@ fn axiom_closure(
         let refuse = |reason: &str| (target, reason.to_owned());
         if !node.is_axiom {
             return Err(refuse("its blank node is not typed owl:Axiom"));
+        }
+        if let Some(other) = node.other_type {
+            return Err(refuse(&format!(
+                "its blank node is also typed {other}, so it is more than an axiom annotation"
+            )));
         }
         let [Some(property)] = node.properties.as_slice() else {
             return Err(refuse(
@@ -917,6 +932,11 @@ fn axiom_closure(
         if node.sources != 1 || node.named_sources != 1 {
             return Err(refuse(
                 "its axiom annotation does not have exactly one named owl:annotatedSource",
+            ));
+        }
+        if node.targets != 1 {
+            return Err(refuse(
+                "its axiom annotation does not have exactly one owl:annotatedTarget",
             ));
         }
         if node.referred_to {
@@ -2261,6 +2281,54 @@ mod tests {
                owl:annotatedSource :a ; owl:annotatedTarget <{BAD_SOURCE}> .\n"
         ));
         assert_refused(&status, &["referred to"]);
+    }
+
+    /// An annotation of a bad `dc:source` with one part of it replaced.
+    fn annotation(types: &str, property: &str, source: &str, target: &str) -> GraphStatus {
+        load_prefixed(&format!(
+            ":a a owl:Class .\n\
+             _:r2 {types} {property} {source} {target} vc:sourceLocator \"p. 4\" .\n"
+        ))
+    }
+
+    #[test]
+    fn an_annotation_is_left_out_only_when_it_is_nothing_but_one_axiom_annotation() {
+        // Each row breaks one condition of the rule and nothing else.
+        let types = "a owl:Axiom ;";
+        let property = "owl:annotatedProperty dc:source ;";
+        let source = "owl:annotatedSource :a ;";
+        let target = format!("owl:annotatedTarget <{BAD_SOURCE}> ;");
+        let whole = annotation(types, property, source, &target);
+        assert!(whole.available, "{:?}", whole.error);
+        assert_eq!((whole.triples, whole.rejected_statements), (1, 5));
+
+        let untyped = annotation("", property, source, &target);
+        assert_refused(&untyped, &["not typed owl:Axiom"]);
+        let other_type = annotation("a owl:Annotation ;", property, source, &target);
+        assert_refused(&other_type, &["not typed owl:Axiom"]);
+        // A second type says the node is something else as well.
+        let second_type = annotation("a owl:Axiom, owl:Class ;", property, source, &target);
+        assert_refused(&second_type, &["typed", "owl#Class"]);
+
+        for two_or_none in ["", "owl:annotatedProperty dc:source, dc:references ;"] {
+            let status = annotation(types, two_or_none, source, &target);
+            assert_refused(&status, &["exactly one named owl:annotatedProperty"]);
+        }
+        for two_or_none in [
+            "",
+            "owl:annotatedSource :a, :b ;",
+            "owl:annotatedSource \"a\" ;",
+        ] {
+            let status = annotation(types, property, two_or_none, &target);
+            assert_refused(&status, &["exactly one named owl:annotatedSource"]);
+        }
+        let two_targets = annotation(
+            types,
+            property,
+            source,
+            &format!("owl:annotatedTarget <{BAD_SOURCE}>, <https://example.org/good> ;"),
+        );
+        assert_refused(&two_targets, &["exactly one owl:annotatedTarget"]);
     }
 
     // --- the drop rule is an allowlist: everything else refuses the graph ----
