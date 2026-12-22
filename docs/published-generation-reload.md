@@ -152,7 +152,7 @@ $PUB/ontomark/bin/ontomark --repo "$PUB/src-$SHA" \
 
 `data/` in the output holds the Loom bundle, with `.generation.json` listing its
 artefacts by path relative to `data/`. `--with-rvdb` calls the embedder at
-`ONTOMARK_EMBED_ENDPOINT` (default `http://192.168.2.132:9997/v1/embeddings`).
+`ONTOMARK_EMBED_ENDPOINT` (default: the estate's own embedding host, port 9997).
 
 **2. Make the semantic artefact and verify**, in its own process:
 
