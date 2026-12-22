@@ -55,6 +55,7 @@ make_stub_ontomark() { # make_stub_ontomark PATH
 #!/usr/bin/env bash
 # stub ontomark: logs its identity and the commit it was given; STUB_FAIL=1 fails like the real tool
 echo "stub-ontomark ${STUB_ID:-?} head=$(git -C "$2" rev-parse HEAD) detached=$(git -C "$2" symbolic-ref -q HEAD >/dev/null && echo no || echo yes)" >>"${STUB_LOG:?}"
+printf 'args:' >>"$STUB_LOG"; printf ' %s' "$@" >>"$STUB_LOG"; echo >>"$STUB_LOG"
 echo "STDOUT-STATS-NOISE"
 if [[ "${STUB_FAIL:-}" == 1 ]]; then
     for i in $(seq 1 100); do echo "noise line $i" >&2; done
@@ -129,6 +130,24 @@ check "corpus pin: log names the tag and the revision it came from" grep -q "ont
 check "corpus pin: the v0.15.0 tool ran, not the local v0.9.0" grep -q "stub-ontomark new head=$(git -C "$W/corpus" rev-parse origin/main) detached=yes" "$W/stub.log"
 check "corpus pin: the tool's stdout stays out of the log" bash -c "! grep -q STDOUT-STATS-NOISE '$W/out'"
 check "corpus pin: no last-failure after success" test ! -e "$W/state/last-failure"
+
+# 1b. the build flags are those of visionGraph's publish workflow, plus --with-rvdb.
+# This corpus has no ontology/profile/profile.yaml, so no --profile is passed.
+ARGS="$(grep '^args:' "$W/stub.log" | tail -n 1)"
+for flag in "--vault all" "--out " "--publish-out " "--with-markdown-mirror" "--certificate-out " "--stats" "--with-rvdb"; do
+    check "corpus pin: build passes ${flag% }" grep -q -- " $flag" <<<"$ARGS"
+done
+check "corpus pin: no profile file, no --profile" bash -c "! grep -q -- ' --profile' <<<'$ARGS'"
+
+# 1c. a corpus revision with a profile file is built with it, as its publish workflow does
+mkdir -p "$W/corpus/ontology/profile"; echo 'name: test' >"$W/corpus/ontology/profile/profile.yaml"
+git -C "$W/corpus" add -A; git -C "$W/corpus" commit -q -m profile; git -C "$W/corpus" push -q origin HEAD:main 2>/dev/null
+: >"$W/stub.log"
+nightly "$W" STUB_ID=new
+ARGS="$(grep '^args:' "$W/stub.log" | tail -n 1)"
+check "profile: run succeeds" test "$RC" = 0
+check "profile: --profile names the clone's ontology/profile/profile.yaml, before the subcommand" \
+    grep -Eq -- "^args: --repo [^ ]+/src --profile [^ ]+/src/ontology/profile/profile\.yaml build " <<<"$ARGS"
 
 # 2. override: LOOM_ONTOMARK_PIN=local uses the script's own pin
 : >"$W/stub.log"; rm -rf "$W/state/bundles"/[0-9a-f]*

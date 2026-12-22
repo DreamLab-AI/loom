@@ -195,7 +195,15 @@ log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
 # the closure that is published (.github/workflows/publish.yml, step
 # "ontomark build → artefacts + content staging", on origin/main):
 #
-#   from the publish workflow (same flags, same order):
+#   from the publish workflow (same flags, same order; checked against
+#   visionGraph origin/main 29d6a86dc on 2026-12-20):
+#     --profile FILE            ontology/profile/profile.yaml of the revision
+#                               being built (publish.yml has passed it since
+#                               visionGraph 342cb3add, 15 Dec 2026). ontomark
+#                               reads the path from the working directory, not
+#                               from --repo, so it is given inside the clone. A
+#                               revision without the file predates it and its
+#                               own workflow passed no --profile: none is passed.
 #     --vault all               both vaults; the default is `knowledge` only and
 #                               would silently build fewer pages
 #     --out DIR                 the bundle (the workflow's `site-data`; here a
@@ -216,7 +224,13 @@ log "building $WANT with ontomark $ONTOMARK_RELEASE_TAG"
 # The publish workflow's `ontomark validate --vault all` and
 # `ontomark repair bodies --vault all --check` are gates on the source, not part
 # of the build, and are left to visionGraph's CI.
-run_step "ontomark build" "$WORK/build.err" "$ONTOMARK" --repo "$WORK/src" build \
+PROFILE_ARGS=()
+if [[ -f "$WORK/src/ontology/profile/profile.yaml" ]]; then
+    PROFILE_ARGS=(--profile "$WORK/src/ontology/profile/profile.yaml")
+else
+    log "$SHA has no ontology/profile/profile.yaml; building with ontomark's default profile"
+fi
+run_step "ontomark build" "$WORK/build.err" "$ONTOMARK" --repo "$WORK/src" "${PROFILE_ARGS[@]}" build \
     --vault all \
     --out "$WORK/out" \
     --publish-out "$WORK/publish" \
