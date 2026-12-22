@@ -277,8 +277,20 @@ fixed sentence per code, never text from the corpus. `GET /health` has one boole
 `nightly_refused`. Both are `null` when the service cannot tell (no directory, or an unreadable
 record), with the reason under `nightly.reason`. The record goes as soon as a run refuses nothing,
 even if its build then fails, and when the newest revision is already installed. `false` does
-**not** mean the nightly ran or succeeded: a failed fetch or build, or a timer that is off, is
-visible in the unit's state, `last-failure` and the generation's age.
+**not** mean the nightly ran or succeeded; for that, read its last run.
+
+**When the nightly stops running.** Every run writes `bundles/nightly-last-run.json` as it starts and
+again as it ends, whatever became of it. `GET /loom/generation` shows it as `nightly.last_run`:
+`started_at`, `age_seconds`, `result` (`installed`, `current`, `refused`, `failed`, `locked`, or
+`running` while it runs or if it was killed) and `ok_at`, the start of the last run that ended
+`installed` or `current`. The timer fires once a day with up to ten minutes of delay, so a monitor
+should alert when:
+
+- `age_seconds` is more than **93600** (26 hours): a night was missed;
+- `ok_at` is more than **180000** seconds ago (50 hours): two nights in a row did not end well;
+- `last_run` is `null` more than a day after this version was deployed: no run has left a record.
+
+`result: "running"` for more than two hours means that the run was killed: the unit stops it at two.
 
 **Build flags.** They are those of visionGraph's publish workflow (`.github/workflows/publish.yml`
 on `origin/main`, step "ontomark build → artefacts + content staging"; no other workflow there

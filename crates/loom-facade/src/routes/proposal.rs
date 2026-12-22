@@ -3,18 +3,18 @@
 //!
 //! The contract has one author, the crate `nostr-bbs-core` of the public
 //! repository `DreamLab-AI/nostr-rust-forum`. This module restates the few
-//! rules the ledger route needs, because no published release has them: the
-//! newest, `1.0.0-beta.24`, was cut before `decision_adopts_proposal` and
-//! `expired_proposal_refusal` were added, and depending on it for the rest
-//! would add 38 packages to the lockfile, a C library among them. The forum's own shared vectors are run
-//! against this module through the real route (`tests/decision_proposal.rs`), and
-//! the vector files are pinned by commit and SHA-256. When a release carries the
-//! functions, replace this module with calls to it.
+//! rules the ledger route needs. The first release with all of them is
+//! `1.0.0-beta.26`; depending on the crate would add its whole dependency tree, a
+//! C library included, to the lockfile for a few pure functions. The forum's own
+//! shared vectors are run against this module through the real route
+//! (`tests/decision_proposal.rs`), and the vector files are pinned by commit and
+//! SHA-256 ([`CONTRACT_REVISION`], [`CONTRACT_COMMIT`]).
 //!
 //! | Here | In `nostr-bbs-core` |
 //! |---|---|
 //! | [`SignedAction`] | `governance::broker::DecisionOutcome` |
 //! | [`adopts`] | `ontology_governance::decision_adopts_proposal` |
+//! | [`opposes`] | `ontology_governance::decision_level_refusal` |
 //! | [`is_late`] | `governance::expired_proposal_refusal` |
 //! | [`Proposal::read`] | `ontology_governance::proposal_expiry_refusal` |
 //! | [`forum_instant`] | `ontology_governance::parse_rfc3339_utc` |
@@ -26,6 +26,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::attest::DecisionOutcome;
+
+/// The revision of the forum's governance contract this module was checked
+/// against, by its shared vectors.
+pub const CONTRACT_REVISION: &str = "1.1";
+/// The commit of `DreamLab-AI/nostr-rust-forum` those vectors come from.
+pub const CONTRACT_COMMIT: &str = "138f63a8dc64356ed19ce0b0d0875ee2e7b8fab6";
 
 /// The panel whose requests propose changes to the ontology.
 const ONTOLOGY_PANEL: &str = "ontology-governance";
@@ -106,6 +112,19 @@ fn is_demotion(level: &str) -> Option<bool> {
         "demotion" => Some(true),
         _ => None,
     }
+}
+
+/// Whether `action` is a `promote` or `demote` that a proposal of `level` cannot
+/// be adopted by, which the relay refuses to store
+/// (`blocked: decision_level_mismatch`, contract amendment 1.1). A proposal with
+/// no `level` is not judged, nor is another verb or the subject.
+#[must_use]
+pub fn opposes(action: &str, level: Option<&str>) -> bool {
+    level.is_some_and(|level| match action {
+        "promote" => is_demotion(level) != Some(false),
+        "demote" => is_demotion(level) != Some(true),
+        _ => false,
+    })
 }
 
 /// Whether a decision adopts a proposal of `level` about `subject`, so that it
@@ -206,9 +225,9 @@ const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
 /// read the same one.
 ///
 /// `YYYY-MM-DD`, then `T`, `t` or a space, then `HH:MM:SS` with the second up to
-/// 60, an optional fraction (dropped), and `Z`, `z`, `±HH:MM` or nothing, which
-/// is UTC. Wider than RFC 3339 in the last point and in the second 60 at any
-/// minute. The two numbers of an offset are read by `i64`'s own parser, as the
+/// 60, an optional fraction (dropped), and `Z`, `z` or `±HH:MM`. Without an
+/// offset the instant is not known, so there is none. Wider than RFC 3339 in the
+/// second 60 at any minute. The two numbers of an offset are read by `i64`'s own parser, as the
 /// forum reads them, so each may itself carry a sign.
 #[must_use]
 pub fn forum_instant(text: &str) -> Option<i64> {
@@ -243,7 +262,7 @@ pub fn forum_instant(text: &str) -> Option<i64> {
         }
     }
     let offset = match rest.as_bytes() {
-        [] | [b'Z' | b'z'] => 0,
+        [b'Z' | b'z'] => 0,
         [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
             let hours: i64 = rest.get(1..3)?.parse().ok()?;
             let minutes: i64 = rest.get(4..6)?.parse().ok()?;
@@ -336,9 +355,11 @@ impl Proposal {
     /// or a value too long to record.
     ///
     /// # Errors
-    /// When `stale_after` is declared and cannot be read, is given only inside
-    /// `fields`, or comes without a `level` tag; or when the level or the
-    /// subject is longer than the ledger records.
+    /// With a `level` tag, when the content is not a JSON object, or it declares
+    /// an expiry (`stale_after` or the misspelt `staleAfter`, at the top level or
+    /// inside `fields`) and no top-level `stale_after` can be read. Without one,
+    /// when it declares an expiry at all. Or when the level or the subject is
+    /// longer than the ledger records.
     pub fn read(
         event_id: &str,
         signed_by: &str,
@@ -347,23 +368,30 @@ impl Proposal {
     ) -> Result<Self, String> {
         let content: Value = serde_json::from_str(content).unwrap_or(Value::Null);
         let level = tag(tags, "level");
-        let declared = content.get("stale_after");
-        let nested = content
-            .get("fields")
-            .is_some_and(|fields| fields.get("stale_after").is_some());
-        let stale_after = declared.and_then(instant);
-        if level.is_none() && declared.is_some() {
+        if level.is_some() && !content.is_object() {
             return Err(
-                "the request event declares a stale_after but carries no `level` tag, so the \
+                "the request event has a `level` tag and its content is not a JSON object, so \
+                 the forum relay refuses it"
+                    .to_owned(),
+            );
+        }
+        let declared = [Some(&content), content.get("fields")]
+            .into_iter()
+            .flatten()
+            .any(|o| o.get("stale_after").is_some() || o.get("staleAfter").is_some());
+        let stale_after = content.get("stale_after").and_then(instant);
+        if level.is_none() && declared {
+            return Err(
+                "the request event declares an expiry but carries no `level` tag, so the \
                  forum relay refuses it"
                     .to_owned(),
             );
         }
-        if level.is_some() && (declared.is_some() || nested) && stale_after.is_none() {
+        if declared && stale_after.is_none() {
             return Err(
-                "the request event declares a stale_after the forum relay cannot read, so the \
-                 relay refuses it (whole Unix seconds, or a date and time such as \
-                 2026-10-06T00:00:00Z, at the top level)"
+                "the request event declares an expiry the forum relay cannot read, so the relay \
+                 refuses it: it must be `stale_after`, at the top level, in whole Unix seconds \
+                 or as a date and time with an offset, such as 2026-10-06T00:00:00Z"
                     .to_owned(),
             );
         }

@@ -271,6 +271,18 @@ pub enum RequesterPolicy {
 }
 
 impl RequesterPolicy {
+    /// The rule in force in one word, as `GET /loom/attest/verify` and
+    /// `GET /loom/generation` state it.
+    #[must_use]
+    pub const fn rule(&self) -> &'static str {
+        match self {
+            Self::Unset => "unset",
+            Self::Listed(_) => "listed",
+            Self::AnyKeyForDevelopment => "development_any_key",
+            Self::Unloaded => "not_loaded",
+        }
+    }
+
     /// Whether a request signed by the key written as `hex` may be recorded.
     #[must_use]
     pub fn admits(&self, hex: &str) -> bool {

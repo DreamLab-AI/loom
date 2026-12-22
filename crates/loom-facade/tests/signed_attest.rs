@@ -722,7 +722,7 @@ async fn a_ledger_written_before_still_verifies_with_the_roster_off_and_on() {
     let rig = Rig::over(old_ledger(), Some(roster()));
     assert_eq!(
         rig.verify().await,
-        json!({"ok": true, "length": 1}),
+        json!({"ok": true, "length": 1, "requester_rule": "listed"}),
         "an old row is not a signed row, and is not reported as one"
     );
 }
@@ -1079,8 +1079,17 @@ async fn an_expiry_for_a_case_with_a_signed_decision_is_refused() {
         } else {
             action
         };
-        let event = decision_event(&human(), action);
-        let (status, body) = rig.attest_as(GATEWAY_TOKEN, request(outcome, &event)).await;
+        let proposed = fitting(action, &case_request(CASE));
+        let mut tags = tags_for(CASE);
+        proposed["id"]
+            .as_str()
+            .expect("id")
+            .clone_into(&mut tags[1][1]);
+        let content = json!({ "action": action, "iri": IRI }).to_string();
+        let event = sign_at(&human(), 31403, &tags, &content, base());
+        let mut body = request(outcome, &event);
+        body["request_event"] = proposed;
+        let (status, body) = rig.attest_as(GATEWAY_TOKEN, body).await;
         assert_eq!(status, StatusCode::CREATED, "{action}: {body}");
 
         let (status, body) = rig
@@ -1152,12 +1161,33 @@ async fn without_a_roster_expiry_is_ledgered_as_before_and_decisions_may_follow_
     assert_eq!(rig.rows().len(), 2);
 }
 
+/// `request`, a content proposal, as a demotion when `action` is `demote`: the
+/// relay refuses a verb opposite to the proposal.
+fn fitting(action: &str, request: &Value) -> Value {
+    if action != "demote" {
+        return request.clone();
+    }
+    let mut tags: Vec<Vec<String>> = serde_json::from_value(request["tags"].clone()).expect("tags");
+    for tag in &mut tags {
+        if tag[0] == "level" {
+            "demotion".clone_into(&mut tag[1]);
+        }
+    }
+    sign_at(
+        &agent(),
+        31402,
+        &tags,
+        request["content"].as_str().expect("content"),
+        request["created_at"].as_u64().expect("created_at"),
+    )
+}
+
 // --- 7. a signed decision is never pre-empted by an unsigned expiry ----------
 
 /// The case's proposal, its deadline passed, and a first-order decision on it.
 fn expired_and_decided(action: &str, signed_after: i64) -> (Value, Value) {
     let deadline = base() + 1_000;
-    let past = proposal_event(CASE, &json!(deadline));
+    let past = fitting(action, &proposal_event(CASE, &json!(deadline)));
     let mut tags = tags_for(CASE);
     past["id"].as_str().expect("id").clone_into(&mut tags[1][1]);
     let decision = sign_at(
