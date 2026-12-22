@@ -27,14 +27,16 @@
 //! file. The re-vendoring checklist for the next ontomark release is in
 //! `docs/published-generation-reload.md` ("When ontomark releases").
 //!
-//! Two tests wait for an ontomark release after 0.16.0 and are ignored with
-//! the reason: ontomark 0.16.0 writes a source URL containing `[` into
-//! `ontology.ttl` unencoded, so the Loom's graph store refuses the whole file
-//! and SPARQL and label search run degraded (fixed in
-//! the next ontomark release); and it publishes a source `locator` naming a
-//! private page as written (fixed there too). Bump the
-//! workspace `ontomark-compile` and `ontomark-profile-estate` to that release
-//! and remove both `#[ignore]`s.
+//! One test waits for an ontomark release after 0.16.0 and is ignored:
+//! `no_read_path_exports_a_private_name`. 0.16.0 publishes a source `locator`
+//! naming a private page as written, and it writes a source URL containing `[`
+//! unencoded. In this fixture the two meet on one source: the graph store leaves
+//! that source's annotation out for its address, and the private name goes with
+//! it. So the ignored test would pass today, for the wrong reason, and must not
+//! be un-ignored on the strength of that. The test after it puts the locator on
+//! an address that loads and pins the leak. At the next ontomark release bump the
+//! workspace `ontomark-compile` and `ontomark-profile-estate` and remove the
+//! `#[ignore]`.
 
 // Prose names ontomark, VisionFlow and file names verbatim.
 #![allow(clippy::doc_markdown)]
@@ -122,12 +124,19 @@ impl Served {
 
 /// Build the fixture with the pinned ontomark and serve its `data/`.
 fn served() -> Served {
+    served_after(|_| ())
+}
+
+/// [`served`], with `edit` applied to the copy of the vault that is built (the
+/// vendored files are pinned and never change).
+fn served_after(edit: impl FnOnce(&Path)) -> Served {
     use ontomark_compile::build::{self, Scope};
     use ontomark_compile::input::vocabulary::Vocabulary;
 
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     copy_tree(&bundle().join("vault"), &repo);
+    edit(&repo);
     let out = dir.path().join("out");
     let build_contract = &contract()["build"];
     let options = build::Options {
@@ -491,9 +500,10 @@ async fn no_read_path_exports_a_private_identity() {
 }
 
 #[tokio::test]
-#[ignore = "needs an ontomark-compile release after 0.16.0: 0.16.0 publishes a source \
-            `locator` naming a private page as written (vc:sourceLocator), and its ontology.ttl does not load \
-            (see the graph test); both are fixed in the next release; remove with the bump"]
+#[ignore = "says nothing under ontomark 0.16.0: that release publishes a source `locator` \
+            naming a private page (vc:sourceLocator), but the fixture's only such locator is on an \
+            address that does not parse, so the graph store leaves it out and the name with it. \
+            The leak itself is pinned by the test below; un-ignore with the ontomark bump"]
 async fn no_read_path_exports_a_private_name() {
     let served = served();
     assert!(
@@ -507,6 +517,47 @@ async fn no_read_path_exports_a_private_name() {
         "private names leave the Loom:\n{}",
         found.join("\n")
     );
+}
+
+/// The leak the ignored test above is about, where it can be seen.
+///
+/// In the fixture the locator naming a private page sits on the one source whose
+/// address does not parse, so the graph store leaves the whole annotation out
+/// and the name with it: the ignored test then finds nothing, whatever ontomark
+/// does. Here the same locator is on an address that loads.
+///
+/// ontomark 0.16.0 publishes it as written and the Loom serves it over SPARQL.
+/// This test says so while `producer::PRIVATE_NAME_CONFORMANCE_ACTIVE` is
+/// `false`, so nobody can read the ignored test's silence as safety; it fails as
+/// soon as the pinned ontomark stops publishing the name, and once the constant
+/// is `true` it requires that nothing leaks.
+#[tokio::test]
+async fn a_private_name_in_the_locator_of_a_loadable_source_leaks_exactly_while_we_say_so() {
+    use loom_facade::producer::PRIVATE_NAME_CONFORMANCE_ACTIVE;
+
+    let served = served_after(|repo| {
+        let page = repo.join("knowledge/Public Anchor.md");
+        let text = std::fs::read_to_string(&page).unwrap();
+        let mended = text.replace("author[0]=17", "author=17");
+        assert_ne!(text, mended, "the fixture's bad address moved");
+        assert!(mended.contains("author=17', rel: reference, locator: 'the passage on Hidden"));
+        std::fs::write(&page, mended).unwrap();
+    });
+    let status = served.state.graph.status();
+    assert!(status.available, "{:?}", status.error);
+    assert_eq!(status.rejected_statements, 0, "nothing hides the locator");
+    let answers = every_read(&served).await;
+    let found = leaks(&answers, &strings(&contract()["never_exported"]["text"]));
+    let expected: &[&str] = if PRIVATE_NAME_CONFORMANCE_ACTIVE {
+        &[]
+    } else {
+        &[
+            "/loom/sparql: Hidden Prototype",
+            "/sparql: Hidden Prototype",
+            "loom.sparql: Hidden Prototype",
+        ]
+    };
+    assert_eq!(found, expected, "the private names that leave the Loom");
 }
 
 // No longer ignored: ontomark 0.16.0 writes one source URL with an unencoded

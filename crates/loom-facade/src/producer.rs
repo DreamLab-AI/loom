@@ -2,14 +2,16 @@
 //! conformance with ontomark's adversarial fixture is actually checked.
 //!
 //! The Loom serves what `ontomark build` writes, so whether it can leak a
-//! private page depends on the ontomark it pins: the CLI release in
-//! `deploy/ontomark-release.env` (which builds the bundle the nightly
-//! promotes) and the `ontomark-compile` crate in the workspace manifest
-//! (which reads it). Its test against ontomark's adversarial fixture
+//! private page depends on two ontomarks: the CLI that built the bundle (the
+//! nightly takes the one visionGraph's own publish workflow pins, if the Loom's
+//! `deploy/ontomark-allowed.txt` lists it, and `deploy/ontomark-release.env` when
+//! that workflow names none) and the `ontomark-compile` crate in the workspace
+//! manifest (which reads it). Its test against ontomark's adversarial fixture
 //! (`tests/ontomark_adversarial_bundle.rs`) can only be as strong as that pin:
 //! `no_read_path_exports_a_private_name` is ignored while the pinned release
 //! publishes a source locator naming a private page, and the vendored fixture
-//! is the copy from before ontomark's fail-closed visibility ruling.
+//! is the copy from before ontomark's fail-closed visibility ruling. The test
+//! after it pins that leak: the Loom serves such a locator over SPARQL today.
 //!
 //! `GET /health` reports all of this in `producer` ([`ProducerStatus`]) and
 //! the service warns at start-up while the private-name test is not active, so
@@ -21,8 +23,9 @@
 //! What to do at the next ontomark release is in
 //! `docs/published-generation-reload.md` ("When ontomark releases").
 
-/// `deploy/ontomark-release.env`, compiled in so `/health` names the release
-/// the nightly builds with.
+/// `deploy/ontomark-release.env`, compiled in so `/health` names the release this
+/// build falls back to. It is not a record of what built the served bundle: that
+/// is `generation.built_by`.
 const RELEASE_ENV: &str = include_str!("../../../deploy/ontomark-release.env");
 
 /// The `ontomark-compile` version the workspace manifest pins (the crate that
@@ -32,7 +35,8 @@ pub const ONTOMARK_COMPILE_PIN: &str = "0.16.0";
 
 /// Whether `no_read_path_exports_a_private_name` runs (is not `#[ignore]`d)
 /// for the pinned producer. `false` while the pin is 0.16.0, which publishes
-/// a source locator naming a private page as written.
+/// a source locator naming a private page as written; the Loom then serves it
+/// wherever the source's address loads.
 pub const PRIVATE_NAME_CONFORMANCE_ACTIVE: bool = false;
 
 /// sha256 of the vendored fixture's `SHA256SUMS`
@@ -44,8 +48,10 @@ pub const VENDORED_ADVERSARIAL_MANIFEST_SHA256: &str =
 /// What `/health` reports as `producer`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProducerStatus {
-    /// `ONTOMARK_RELEASE_TAG` from `deploy/ontomark-release.env`, the CLI the
-    /// nightly builds bundles with; `None` if the file names none.
+    /// `ONTOMARK_RELEASE_TAG` from `deploy/ontomark-release.env` as it was when
+    /// this binary was built: the CLI the nightly uses when visionGraph's
+    /// workflow names none. The release that built the served bundle is in
+    /// `generation.built_by`. `None` if the file names none.
     pub ontomark_release: Option<String>,
     /// [`ONTOMARK_COMPILE_PIN`].
     pub ontomark_compile: String,
