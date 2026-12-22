@@ -254,13 +254,31 @@ names none, and the override with `LOOM_ONTOMARK_PIN=local`. Either way the rele
 workflow's tag and sha256 together, so the workflow only chooses among releases a reviewed change to
 the Loom has allowed. **When visionGraph moves to a release that is not listed, the nightly refuses,
 writes `last-failure` with `step=ontomark pin`, and the installed generation stays until the line is
-added and the checkout updated.** The profile must be a regular file of the revision; its sha256 is
+added and the checkout updated.** So a new ontomark release needs its line there, with the asset's
+sha256, **before** visionGraph moves to it: release ontomark, add the line in a reviewed change to
+the Loom, update the nightly's checkout, then change visionGraph's pin. The profile must be a regular file of the revision; its sha256 is
 logged, and a symbolic link on its path is refused. The binary is sha256-verified and cached
 under `~/.local/state/loom/ontomark/<tag>/`. The nightly uses the flags below, builds the semantic database with
 `promote_vault_build`,
 renames the finished bundle to `~/.local/state/loom/bundles/<sha>` and runs `promote_generation`. The
 build happens outside the data directory, so the service never sees a half-built bundle. It does not
 restart the service.
+
+**When the nightly refuses.** An unlisted release, an unusable pin, a download with the wrong
+checksum and a linked build profile all leave the installed generation in place, so the service looks
+healthy and slowly goes stale. Each run that refuses writes two files:
+
+- `~/.local/state/loom/last-failure`: the step, the time and what was refused, for the operator on the host;
+- `~/.local/state/loom/bundles/nightly-status.json`: how many runs in a row refused, and a code. The
+  service reads it through its mount of that directory (`LOOM_RETAINED_BUNDLES_DIR`).
+
+`GET /loom/generation` then answers `nightly: {"refused": true, "refusals": 3, "reason": "…"}` with a
+fixed sentence per code, never text from the corpus. `GET /health` has one boolean,
+`nightly_refused`. Both are `null` when the service cannot tell (no directory, or an unreadable
+record), with the reason under `nightly.reason`. The record goes as soon as a run refuses nothing,
+even if its build then fails, and when the newest revision is already installed. `false` does
+**not** mean the nightly ran or succeeded: a failed fetch or build, or a timer that is off, is
+visible in the unit's state, `last-failure` and the generation's age.
 
 **Build flags.** They are those of visionGraph's publish workflow (`.github/workflows/publish.yml`
 on `origin/main`, step "ontomark build → artefacts + content staging"; no other workflow there
@@ -341,6 +359,9 @@ A graph store loads a bundle's Turtle in one of three ways:
   The bundle digests still name the whole bundle. `/health` needs no token, so it gives the count
   and never the text of a statement; `GET /loom/generation` lists the first eight under
   `graph.rejected`, each cut to 300 characters.
+- **Version.** `graph.version_iri` on `/health` is at most 200 characters of the corpus's
+  `owl:versionIRI` (then `...`), with any character other than ASCII letters, digits and
+  `-._~:/?#@%=&+` shown as `_`. `GET /loom/generation` has it as published, cut to 300 characters.
 
 The promotion log line (`promote_generation`) carries `rejected_count`, every left-out statement as
 `rejected_statements` (file, subject, predicate, object, reason) and `served_graph_digest`; all

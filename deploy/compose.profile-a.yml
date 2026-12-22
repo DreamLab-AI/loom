@@ -49,6 +49,9 @@ services:
       # names the token-file callers that may record one (caller tokens must be
       # on too, or every unsigned expiry is still refused).
       # LOOM_ATTEST_EXPIRY_CALLERS: "<caller name>"
+      # The 64-hex keys that may have signed a case request (the agents that
+      # propose). Without it every case is reported with authority `relay`.
+      # LOOM_ATTEST_REQUESTERS: "<64-hex pubkey>,<64-hex pubkey>"
       #
       # Listen address (default 0.0.0.0). 127.0.0.1 would also cut off the LAN
       # DNAT to :8084 that this profile relies on, so leave it unset here.
