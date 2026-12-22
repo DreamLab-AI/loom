@@ -70,7 +70,7 @@ async fn each_kind_of_refusal_has_its_own_fixed_sentence() {
 
 #[tokio::test]
 async fn no_record_means_nothing_was_refused() {
-    let none = json!({ "refused": false, "refusals": 0, "reason": null });
+    let none = json!({ "refused": false, "refusals": 0, "reason": null, "last_run": null });
     assert_eq!(told(None).await, (json!(false), none));
 }
 
@@ -87,10 +87,63 @@ async fn what_cannot_be_read_is_unknown_and_not_a_clean_bill() {
         assert!(nightly["refused"].is_null(), "{start}: {nightly}");
         assert!(nightly["reason"].is_string(), "{start}: {nightly}");
     }
+    // Nor when the directory it was told of is not there.
+    let gone = tempfile::tempdir().expect("tempdir").path().join("gone");
+    let env = TestEnvBuilder::new()
+        .with_retained_bundles_dir(&gone)
+        .build();
+    let (_, health) = call(env.router(), "GET", "/health", None).await;
+    assert!(health["nightly_refused"].is_null());
     // Nor does a node that was never told where to look claim to know.
     let env = TestEnvBuilder::new().build();
     let (_, health) = call(env.router(), "GET", "/health", None).await;
     assert!(health["nightly_refused"].is_null());
     let (_, generation) = call(env.router(), "GET", "/loom/generation", None).await;
     assert!(generation["nightly"]["refused"].is_null(), "{generation}");
+}
+
+/// `nightly.last_run` over a directory whose run record holds `text`.
+async fn last_run(text: &str) -> Value {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("nightly-last-run.json"), text).expect("write");
+    let env = TestEnvBuilder::new()
+        .with_retained_bundles_dir(dir.path())
+        .build();
+    let (_, health) = call(env.router(), "GET", "/health", None).await;
+    assert!(!health.to_string().contains("last_run"), "not on /health");
+    let (_, generation) = call(env.router(), "GET", "/loom/generation", None).await;
+    generation["nightly"]["last_run"].clone()
+}
+
+#[tokio::test]
+async fn a_nightly_that_stopped_running_shows_its_age() {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    let started = now - 300_000;
+    let run = last_run(&format!(
+        r#"{{"started_at":{started},"result":"failed","ok_at":{}}}"#,
+        started - 86_400
+    ))
+    .await;
+    assert_eq!(run["started_at"], started);
+    assert_eq!(run["result"], "failed");
+    assert_eq!(run["ok_at"], started - 86_400);
+    let age = run["age_seconds"].as_u64().expect("age");
+    assert!((300_000..300_120).contains(&age), "{age}");
+
+    let never_ok = last_run(r#"{"started_at":1,"result":"refused","ok_at":null}"#).await;
+    assert!(never_ok["ok_at"].is_null());
+    // A result this service does not know is not repeated.
+    let odd = last_run(r#"{"started_at":1,"result":"<b>x</b>","ok_at":null}"#).await;
+    assert_eq!(odd["result"], "unknown");
+    for unreadable in [
+        "",
+        "{}",
+        "not json",
+        r#"{"started_at":-1,"result":"failed"}"#,
+    ] {
+        assert!(last_run(unreadable).await.is_null(), "{unreadable}");
+    }
 }

@@ -366,7 +366,40 @@ for link in file directory dangling; do
     rm -f "$W/state/last-failure" "$W/state/bundles/nightly-status.json"
 done
 
-# 10. the shipped list is well formed and holds the shipped fallback pin
+# 10. every run says when it started and how it ended
+last() { # last WORLD FIELD-VALUE: the run record of WORLD holds it, whole and well formed
+    grep -qxE '\{"started_at":[0-9]+,"result":"[a-z]+","ok_at":([0-9]+|null)\}' "$1/state/bundles/nightly-last-run.json" \
+        && grep -qF -- "$2" "$1/state/bundles/nightly-last-run.json"
+}
+new_world runs ""; corpus_pin v0.99.0 "$NEW_SHA"
+began="$(date +%s)"; nightly "$W" STUB_ID=x
+check "run record: refused, never ok" last "$W" '"result":"refused","ok_at":null'
+at="$(sed -n -E 's/.*"started_at":([0-9]+).*/\1/p' "$W/state/bundles/nightly-last-run.json" 2>/dev/null)"
+check "run record: when it started" test "${at:-0}" -ge "$began" -a "${at:-0}" -le "$(date +%s)"
+check "run record: the service's user can read it" test "$(stat -c %a "$W/state/bundles/nightly-last-run.json" 2>/dev/null)" = 644
+corpus_pin v0.15.0 "$NEW_SHA"; mkdir -p "$W/state/ontomark/v0.15.0"; cp "$W/stub-new" "$W/state/ontomark/v0.15.0/ontomark"
+sed "s|^echo \"STDOUT|cp '$W/state/bundles/nightly-last-run.json' '$W/during'; &|" -i "$W/state/ontomark/v0.15.0/ontomark"
+sed -i "s/$NEW_SHA/$(sha_of "$W/state/ontomark/v0.15.0/ontomark")/" "$W/home/deploy/ontomark-allowed.txt"
+corpus_pin v0.15.0 "$(sha_of "$W/state/ontomark/v0.15.0/ontomark")"
+nightly "$W" STUB_ID=new
+check "run record: running while it builds" grep -q '"result":"running"' "$W/during"
+check "run record: installed" bash -c "test $RC = 0 && grep -qE '\"result\":\"installed\",\"ok_at\":[0-9]+' '$W/state/bundles/nightly-last-run.json'"
+check "run record: the scratch directory is still removed" bash -c "! ls -A '$W/state/bundles' | grep -q '^\.build'"
+ok_at="$(sed -n -E 's/.*("ok_at":[0-9]+).*/\1/p' "$W/state/bundles/nightly-last-run.json" 2>/dev/null)"
+nightly "$W" STUB_ID=new STUB_FAIL=1
+check "run record: a failed build keeps when it last went well" last "$W" "\"result\":\"failed\",${ok_at:-none}"
+mv "$W/origin.git" "$W/away.git"; nightly "$W" STUB_ID=x; mv "$W/away.git" "$W/origin.git"
+check "run record: a failed fetch" last "$W" '"result":"failed"'
+mv "$W/home/target/release/promote_generation" "$W/pg"; rm "$W/state/bundles/nightly-last-run.json"
+nightly "$W" STUB_ID=x; mv "$W/pg" "$W/home/target/release/promote_generation"
+check "run record: a missing tool" last "$W" '"result":"failed"'
+( exec 9>"$W/state/nightly.lock"; flock -n 9; nightly "$W" STUB_ID=x )
+check "run record: another run holds the lock" last "$W" '"result":"locked"'
+printf '#!/usr/bin/env bash\necho "{\\"generation\\":\\"visionGraph@%s\\"}"\n' "$(git -C "$W/corpus" rev-parse HEAD)" >"$W/home/target/release/reload_published_generation"
+nightly "$W" STUB_ID=x
+check "run record: already installed" bash -c "test $RC = 0 && grep -qE '\"result\":\"current\",\"ok_at\":[0-9]+' '$W/state/bundles/nightly-last-run.json'"
+
+# 11. the shipped list is well formed and holds the shipped fallback pin
 # shellcheck source=deploy/ontomark-release.env
 source "$DEPLOY/ontomark-release.env"
 check "shipped list: every entry is a tag, an asset and a sha256" \
