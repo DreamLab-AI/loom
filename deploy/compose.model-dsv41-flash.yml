@@ -1,0 +1,47 @@
+# Override profile: AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF (MIT), build
+# IQ2_XXS-Engram-Q3_K (222.7 GB, 7 shards), served INSTEAD OF the default model on :8085
+# (raw) and :8084 (façade). Layer over the base file; swap with:
+#   deploy/model-swap.sh dsv41-flash        # HEALTH_TIMEOUT=3000: a cold read of ~208 GB is slow
+#   deploy/model-swap.sh qwen4-uncensored   # swap back
+#
+# Architecture deepseek41: 40 blocks, 384 routed experts (6 used) + 1 shared, hyper-connections,
+# indexer attention, a per-layer n-gram table. Measured tensor sizes (2026-12-15):
+#   per_layer_token_embd  83.6 GB (Q3_K)  -> CPU, a lookup table
+#   routed experts       132.9 GB (3.3 GB per layer) -> --n-cpu-moe N keeps the first N layers on CPU
+#   everything else       ~6 GB           -> GPU
+# -sm layer puts layers 0-19 on GPU 0 and 20-39 on GPU 1, and --n-cpu-moe counts from layer 0, so
+# it filled GPU 1 alone (33 GB, OOM on 2026-12-15). Explicit -ot keeps the experts of layers
+# 16-19 on GPU 0 and 36-39 on GPU 1 (4 layers, ~13 GB each) and the rest on CPU. Raise it
+# while each card stays under ~22 GiB. Qwen4 fills both cards, so a failed load must leave a
+# stopped container before the rollback starts (the trial used restart: "no"; the base file's unless-stopped applies now).
+# The LoRA is already merged into these weights (do not load lora/). No MTP head, no vision
+# projector, no DSpark draft model in this first run. Speed is bound by CPU memory bandwidth.
+# Card caveat: only IQ2_XXS (not this build) had a generation test, and it answered a Russian
+# prompt in English and repeated itself. Needs llama.cpp image loom-model:llamacpp-v1.1.1
+# (its binary carries the deepseek41 architecture).
+name: loom-model
+services:
+  model:
+    image: loom-model:llamacpp-v1.1.1
+    environment:
+      LOOM_MODEL_PROFILE: dsv41-flash
+      MAIN_GGUF: /models/dsv41-flash-iq2xxs-engram-q3k/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00001-of-00007.gguf
+      MMPROJ: ""
+      MTP_GGUF: ""
+      OVERRIDE_TENSOR: 'per_layer_token_embd=CPU,blk\.([0-9]|1[0-5]|2[0-9]|3[0-5])\.ffn_(gate|up|down)_exps\.weight=CPU'
+      CHAT_TEMPLATE_FILE: ""   # use the template embedded in the GGUF (--jinja)
+      ALIAS: dsv41-flash-iq2xxs-engram-q3k
+      CTX_SIZE: "131072"
+      KV_TYPE: f16
+      EXTRA_ARGS: "-t 6 --poll 0 -ub 2048 -b 2048"
+      VISION: "0"
+      THINKING: "1"
+      REASONING_EFFORT: default
+      REASONING_FORMAT: ""
+      REASONING_PRESERVE: "1"
+      TEMP: "0.6"
+      TOP_P: "0.95"
+      TOP_K: "40"
+      MIN_P: "0.0"
+      SPEC: "off"
+      LORA_GGUF: ""
