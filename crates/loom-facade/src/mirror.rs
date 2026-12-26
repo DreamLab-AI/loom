@@ -135,6 +135,7 @@ impl MirrorStore {
             class_count: None,
             content_digest: None,
             page_count: None,
+            ontology_digest: None,
             vocabulary_version: None,
             stale_after: None,
         })
@@ -165,6 +166,7 @@ impl MirrorStore {
             class_count: None,
             content_digest: None,
             page_count: None,
+            ontology_digest: None,
             vocabulary_version: None,
             stale_after: None,
         })
@@ -202,6 +204,7 @@ impl MirrorStore {
                     class_count,
                     content_digest: None,
                     page_count: None,
+                    ontology_digest: None,
                     vocabulary_version: None,
                     stale_after: None,
                 }
@@ -221,6 +224,7 @@ impl MirrorStore {
                 class_count: None,
                 content_digest: None,
                 page_count: None,
+                ontology_digest: None,
                 vocabulary_version: None,
                 stale_after: None,
             },
@@ -293,6 +297,7 @@ fn vault_build_generation(m: &Value, id: String) -> Generation {
         class_count: usize_field(m, "class_count"),
         content_digest: str_field(m, "content_digest"),
         page_count: usize_field(m, "page_count"),
+        ontology_digest: str_field(m, "ontology_digest"),
         vocabulary_version: m
             .get("vocabulary_version")
             .and_then(Value::as_u64)
@@ -388,8 +393,9 @@ pub struct StrictMarker {
     pub generation: String,
     /// Every artefact the marker lists, in marker order.
     pub artifacts: Vec<StrictArtifact>,
-    /// The marker's declared `content_digest` (C3 only). It identifies the
-    /// source corpus, so it is carried and never compared to the artefact digest.
+    /// The marker's declared `content_digest` (C3 only): the build's digest of
+    /// the published content, not of the serving artefacts, so it is carried
+    /// and never compared to the artefact digest.
     pub declared_content_digest: Option<String>,
 }
 

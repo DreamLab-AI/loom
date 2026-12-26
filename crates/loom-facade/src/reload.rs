@@ -212,8 +212,9 @@ fn contained_artifact(dir: &Path, name: &str) -> Result<PathBuf, ReloadError> {
 /// embedding model or the dimensions, and a marker that changed (or a promotion
 /// that started) while verification ran.
 ///
-/// The marker's declared `content_digest` identifies the source corpus, so it is
-/// carried by the marker and discarded here, not compared: the digest returned
+/// The marker's declared `content_digest` is the build's digest of the published
+/// content, not of the serving artefacts, so it is carried by the marker and
+/// discarded here, not compared: the digest returned
 /// is the one recomputed from the individually verified artefacts, and a
 /// tampered artefact list is caught by those per-file hashes.
 pub fn verified_bundle(dir: &Path) -> Result<Bundle, ReloadError> {

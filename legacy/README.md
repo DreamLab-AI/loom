@@ -1,7 +1,7 @@
 # Legacy — the retired `llm-server` host toolkit
 
 Preserved from `~/githubs/llm-server` when that (un-versioned) repo was retired on
-2026-08-15. The Loom stack (`../docker-compose.yml`) replaced it as the serving path;
+2026-08-15. The Loom stack (now the compose files under `../deploy/`) replaced it as the serving path;
 these files are the fallback/rollback toolkit and the record of how the numbers in
 `../docs/research/` were produced.
 

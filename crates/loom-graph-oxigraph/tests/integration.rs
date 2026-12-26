@@ -281,3 +281,35 @@ async fn real_data_expensive_query_is_stopped() {
         }
     }
 }
+
+/// Classification of a real bundle against the drop rule. Reads the bundle's
+/// data directory (the one holding `ontology.ttl`) from `LOOM_REAL_BUNDLE_DIR`:
+/// the graph must load, and everything the loader left out must be on
+/// [`loom_graph_oxigraph::DROPPABLE_OBJECT_PREDICATES`]. Run with
+/// `LOOM_REAL_BUNDLE_DIR=<site-data/data> cargo test -p loom-graph-oxigraph
+/// --test integration real_bundle -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs LOOM_REAL_BUNDLE_DIR pointing at a real bundle's data directory"]
+fn real_bundle_loads_and_drops_only_listed_predicates() {
+    let dir = std::env::var("LOOM_REAL_BUNDLE_DIR").expect("set LOOM_REAL_BUNDLE_DIR");
+    let store = OxigraphStore::load(&dir);
+    let status = loom_domain::GraphStore::status(&store);
+    assert!(status.available, "refused: {:?}", status.error);
+    println!(
+        "triples={} rejected={} partial={}",
+        status.triples, status.rejected_statements, status.partial
+    );
+    for r in store.rejected_statements() {
+        println!(
+            "left out: {} {} {}: {}",
+            r.subject, r.predicate, r.object, r.reason
+        );
+        let predicate = r.predicate.trim_matches(['<', '>']);
+        assert!(
+            loom_graph_oxigraph::DROPPABLE_OBJECT_PREDICATES.contains(&predicate)
+                || r.subject.starts_with("_:"),
+            "left out a statement of an unlisted predicate: {r:?}"
+        );
+    }
+    assert_eq!(status.partial, status.rejected_statements > 0);
+}

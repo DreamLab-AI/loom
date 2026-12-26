@@ -1,0 +1,13 @@
+scaffold-index.json in this directory is the unmodified output of the pinned
+ontomark CLI, not hand-written:
+
+  release   DreamLab-AI/ontomark v0.16.0, asset ontomark-x86_64-unknown-linux-gnu
+  sha256    e6270b71f0109001badb480134fdff615530d359fcd9f15f070ba6d6527c30ed
+  input     conformance/fixtures/estate-small at tag v0.16.0 (ca41ca9)
+  command   ontomark --repo conformance/fixtures/estate-small build --out out
+  file      out/data/scaffold-index.json
+  made      2026-12-20
+
+The directory name carries the release. When deploy/ontomark-release.env moves
+to another release, regenerate this file with that release's binary and rename
+the directory; tests/alias_contract.rs fails until both are done.

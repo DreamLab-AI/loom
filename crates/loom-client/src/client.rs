@@ -349,8 +349,6 @@ impl LoomClient {
             .requested_max_tokens()
             .unwrap_or(0)
             .max(self.min_max_tokens);
-        let mut last_transient: Option<Error> = None;
-
         for attempt in 1..=self.max_attempts {
             match self.attempt(&request, budget, attempt).await {
                 Ok(Attempt::Answer(outcome)) => return Ok(*outcome),
@@ -358,20 +356,21 @@ impl LoomClient {
                     budget = budget.saturating_mul(2);
                 }
                 Err(e) if e.is_transient() && attempt < self.max_attempts => {
-                    last_transient = Some(e);
                     tokio::time::sleep(self.retry_backoff).await;
                 }
                 Err(e) => return Err(e),
             }
         }
 
-        // The loop ended without an answer: either every attempt truncated, or
-        // the final attempt was transient. Report whichever actually happened.
-        Err(last_transient.unwrap_or(Error::Truncated {
+        // The loop ends without returning only when the final attempt
+        // truncated: a failure on the final attempt, transient or not, has
+        // already been returned above. An earlier transient failure was
+        // retried past, so truncation is what to report.
+        Err(Error::Truncated {
             base: self.base.clone(),
             attempts: self.max_attempts,
             budget,
-        }))
+        })
     }
 
     /// One attempt, with no retry logic of its own.

@@ -1,6 +1,8 @@
 # Loom model engine — llama.cpp llama-server, CUDA build for the host's 2x RTX 6000 Ada
 # (sm_89, 48 GB each; upgraded from 2x Quadro RTX 6000 Turing sm_75 on 2026-12-21).
 # CUDA_ARCH is a build arg: pass --build-arg CUDA_ARCH=75 to rebuild for the old Turing cards.
+# Serves on :8085 whichever model the selected deploy/compose.model-*.yml names (the default
+# profile, compose.model-vision.yml, is Hemmingway-1.5, a Qwen3.8-27B finetune).
 #
 # Current pin: llama.cpp v1.0.0 (2026-11-13), including Ripple/ricursive support.
 # Rollback image: loom-model:b11982 (Turing sm_75 build; runs on Ada only via PTX JIT, if at all).

@@ -49,6 +49,8 @@ pub mod decision_event;
 pub mod grounding;
 mod guard;
 pub mod health;
+#[cfg(feature = "attest")]
+pub mod proposal;
 
 /// Build the full §9 router around an `AppState`, with the tower layer stack:
 /// the caller guard (a no-op unless `LOOM_AUTH_TOKENS_FILE` is set), timeout
@@ -183,6 +185,22 @@ async fn mcp_no_sse() -> Response {
 /// The response separates the three facts the review said were being conflated:
 /// what is LOADED (`identity`), what is on DISK right now (`disk`), and whether
 /// the loaded bytes still verify (`drift`).
+#[cfg(feature = "attest")]
+fn attest_rules(st: &AppState) -> Value {
+    json!({
+        "requester_rule": st.attest_requesters.rule(),
+        "governance_contract": {
+            "revision": proposal::CONTRACT_REVISION,
+            "commit": proposal::CONTRACT_COMMIT,
+        },
+    })
+}
+
+#[cfg(not(feature = "attest"))]
+fn attest_rules(_: &AppState) -> Value {
+    Value::Null
+}
+
 async fn generation(State(st): State<AppState>) -> Response {
     let identity = st.generation.reported_identity();
     let embedding = st.semantic.qualification();
@@ -215,9 +233,18 @@ async fn generation(State(st): State<AppState>) -> Response {
             "matches_loaded": st.generation.disk_matches_loaded(),
         },
         "drift": drift,
+        // Which statements the graph store left out, or why it refused the
+        // graph, shortened. `/health`, which needs no token, has only the count.
+        "graph": health::left_out(&st.graph.status()),
         // `null` for the generation in the data directory; the descriptor when
         // the node started on a retained previous generation (never `served`).
         "fallback": st.generation.fallback().map_or(Value::Null, to_value),
+        // Whose case requests the ledger route relies on, and the contract its
+        // rules were checked against. `null` in a build without the route.
+        "attest": attest_rules(&st),
+        // Whether the nightly refused the corpus's newest revision, how many runs
+        // in a row and why, and its last run. `/health` has only the boolean.
+        "nightly": to_value(&crate::nightly::NightlyStatus::read(&st.config)),
     }))
     .into_response()
 }

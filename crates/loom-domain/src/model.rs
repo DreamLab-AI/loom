@@ -394,13 +394,77 @@ pub struct LabelHit {
     pub predicate: String,
 }
 
-/// The graph adapter's health, surfaced verbatim in `/health`.
+/// The graph adapter's health. `/health` serves it without the text of any
+/// statement (no `rejected`, and one fixed sentence for `error`); the
+/// authenticated `GET /loom/generation` carries that text, shortened.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct GraphStatus {
     pub available: bool,
     pub triples: usize,
     pub loaded_files: Vec<String>,
     pub error: Option<String>,
+    /// The `owl:versionIRI` of the loaded `owl:Ontology` header: the served
+    /// ontology's own identity, which addresses its asserted graph (ADR-2128).
+    /// `None` when the graph is unavailable or carries no header.
+    pub version_iri: Option<String>,
+    /// Statements of the published Turtle left out because a term in them is
+    /// invalid (an IRI or language tag a strict parser refuses). Only
+    /// statements of the few allowlisted citation predicates, and the axiom
+    /// annotations that carry them, are ever left out; any other statement
+    /// with an invalid term refuses the whole graph instead. A bundle with more than the adapter's cap is
+    /// refused whole. `0` when everything loaded, and exact: this count is not
+    /// limited to the samples below.
+    pub rejected_statements: usize,
+    /// The first rejected statements, each naming its file, subject, predicate,
+    /// the offending term and why (at most a handful, for brevity; the count
+    /// above is exact, and the promotion record carries every statement).
+    pub rejected: Vec<String>,
+    /// `true` when `rejected_statements > 0`: the store serves a SUBSET of the
+    /// published Turtle, so the generation is partial however well its marker
+    /// and digests verify. `/health` repeats it as `generation.partial` and the
+    /// MCP manifest names `graph-partial` among its `degraded` entries.
+    pub partial: bool,
+    /// `sha256:<64 hex>` over the statements ACTUALLY LOADED into the store
+    /// (the digest of the SERVED graph), or `None` when the graph is
+    /// unavailable.
+    ///
+    /// It is computed over the input statements in parse order, each file in
+    /// the adapter's fixed order, excluding the statements left out, each
+    /// rendered as one N-Triples line in which blank nodes are renamed
+    /// `_:b0`, `_:b1`, ... by first appearance in the file (the parser's own
+    /// blank-node labels vary from load to load, parse order does not). It is
+    /// therefore stable for identical input bytes, and it changes when a
+    /// statement is left out, which the bundle digests below cannot show.
+    ///
+    /// It is NOT any digest the producer records, and never equals one, even
+    /// when nothing was left out: `content_digest` (here and on the bundle
+    /// identity) covers the artefact FILES' bytes as the build or this process
+    /// read them, and `ontology_digest` (the tail of `version_iri`) is the
+    /// producer's digest of the graph it emitted, in its own canonical form.
+    /// Both name the full bundle. Compare this field with the digest of
+    /// the same bytes loaded elsewhere, not with those.
+    pub served_graph_digest: Option<String>,
+}
+
+/// One statement of the published Turtle that the graph store left out
+/// because a term in it is invalid, in full. A promotion records every one
+/// (the count is bounded by the adapter's `MAX_REJECTED_STATEMENTS`).
+///
+/// Terms are N-Triples text (`<iri>`, `"text"@en`, `_:b0`); a blank node is
+/// renamed by first appearance in its file, as in the served-graph digest.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RejectedStatement {
+    /// The published file the statement was in (`ontology.ttl`, ...).
+    pub file: String,
+    /// The subject term.
+    pub subject: String,
+    /// The predicate term.
+    pub predicate: String,
+    /// The object term.
+    pub object: String,
+    /// Why it was left out: the invalid term, or the axiom annotation it went
+    /// with.
+    pub reason: String,
 }
 
 /// The model backend's reply — HTTP status + the raw OpenAI-shaped JSON body,
@@ -453,7 +517,9 @@ pub struct Generation {
     /// which this process computes over the bytes it actually read: when both
     /// are present and disagree, the disk is not the bundle the builder
     /// committed. `None` on the older mirror marker, which records no such
-    /// digest.
+    /// digest. It names the artefact FILES of the whole bundle, so it does not
+    /// change when the graph store leaves statements out of what it serves;
+    /// [`GraphStatus::served_graph_digest`] covers that.
     #[serde(default)]
     pub content_digest: Option<String>,
     /// Pages in the source vault at this generation (`page_count`). Reported
@@ -465,6 +531,16 @@ pub struct Generation {
     /// the schema half of the generation's identity.
     #[serde(default)]
     pub vocabulary_version: Option<u32>,
+    /// `sha256-12-<hex>` over the asserted graph the build emitted
+    /// (`ontology_digest` in the `ontomark build` marker): the tail of the
+    /// served `ontology.ttl`'s `owl:versionIRI` (VisionClaw ADR-2128). Unlike
+    /// `content_digest` it moves when the vocabulary or the emitter changes
+    /// the ontology under unchanged pages. `None` on a marker that records
+    /// none (older builds, the mirror marker). Like `content_digest` it names
+    /// the whole bundle as the producer emitted it, not the graph the store
+    /// serves when it leaves statements out ([`GraphStatus::served_graph_digest`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ontology_digest: Option<String>,
     /// OKF lifecycle: the instant after which this generation should be treated
     /// as stale (RFC 3339, or a bare `YYYY-MM-DD` date). Carried, reported on
     /// `/health` and named in the MCP manifest's `degraded` list — never

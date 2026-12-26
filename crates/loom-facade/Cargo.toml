@@ -57,7 +57,7 @@ path = "src/bin/promote_generation.rs"
 default = ["attest"]
 # `dep:k256` rides with it: the only Schnorr verification in the facade is the
 # signed-decision check on `POST /loom/attest` (docs/auth-and-signed-attest.md).
-attest = ["dep:loom-attest-proofgate", "dep:k256"]
+attest = ["dep:loom-attest-proofgate", "dep:k256", "dep:time"]
 
 [dependencies]
 loom-domain = { path = "../loom-domain" }
@@ -104,6 +104,9 @@ hex = "0.4"
 # nostr-bbs-core signs and verifies those events with. Pinned exactly: a
 # signature check must not change under a routine `cargo update`.
 k256 = { version = "=0.14.0", default-features = false, features = ["schnorr"], optional = true }
+# RFC 3339 deadlines on the case request an unsigned expiry relies on
+# (`stale_after`). Already in the lockfile through other crates.
+time = { version = "0.3", default-features = false, features = ["std", "parsing"], optional = true }
 
 [dev-dependencies]
 futures-util = "0.3"
@@ -118,6 +121,12 @@ reqwest = { workspace = true }
 # The signed-attestation tests sign their own kind-31403 events the way the
 # forum does (`SigningKey::sign_raw` over the event id).
 k256 = { version = "=0.14.0", default-features = false, features = ["schnorr"] }
+# `tests/ontomark_adversarial_bundle.rs` builds ontomark's adversarial fixture
+# with the ontomark the Loom pins (workspace `ontomark-compile`, here with the
+# reasoner a build needs) and the estate profile of the same release, then
+# serves the result through the real router.
+ontomark-compile = { workspace = true, features = ["whelk-el"] }
+ontomark-profile-estate = "=0.16.0"
 
 [lints]
 workspace = true

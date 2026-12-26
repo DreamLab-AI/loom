@@ -130,6 +130,44 @@ async fn a_permanently_truncated_answer_is_never_returned() {
 }
 
 #[tokio::test]
+async fn a_transient_failure_followed_by_truncation_reports_truncation() {
+    // A 503 on the first attempt and truncation on every later one.
+    // The last thing that happened is truncation, so that is the error; an
+    // earlier, already-retried 503 must not be reported in its place.
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(truncated()))
+        .with_priority(2)
+        .mount(&server)
+        .await;
+
+    let err = client(&server)
+        .chat(ask().max_tokens(2000))
+        .await
+        .unwrap_err();
+
+    match err {
+        Error::Truncated {
+            attempts, budget, ..
+        } => {
+            assert_eq!(attempts, 3);
+            assert_eq!(
+                budget, 8000,
+                "the 503 kept the budget; two truncations doubled it"
+            );
+        }
+        other => panic!("expected Truncated, got {other:?}"),
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
 async fn scaffold_retrieval_is_refused_rather_than_parsed_as_an_answer() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

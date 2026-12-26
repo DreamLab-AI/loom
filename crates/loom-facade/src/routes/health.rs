@@ -19,7 +19,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use loom_domain::{ScoreScale, ServingIdentity};
+use loom_domain::{GraphStatus, ScoreScale, ServingIdentity};
 
 use crate::build_info::BuildInfo;
 use crate::state::{AppState, ConfidenceStats};
@@ -47,7 +47,19 @@ pub struct HealthResponse {
     /// `null` when there is no backend configured (Python parity).
     pub backend_reachable: Option<bool>,
     pub index_classes: usize,
-    /// `GraphStatus` — `{available, triples, loaded_files, error}`.
+    /// `GraphStatus` without the text of any statement ([`public_graph`]) —
+    /// `{available, triples, loaded_files, error, version_iri,
+    /// rejected_statements, partial, served_graph_digest}`. `error` is `null` or
+    /// one fixed sentence; which statements were left out, and why a graph was
+    /// refused, is in the authenticated `GET /loom/generation` under `graph`.
+    ///
+    /// `served_graph_digest` is the digest of the graph the store SERVES, over
+    /// the statements actually loaded (see `GraphStatus::served_graph_digest`
+    /// for its definition). It is not the bundle's `content_digest` (a digest
+    /// of the artefact files) nor its `ontology_digest` (the producer's digest
+    /// of the graph it emitted), and it never equals either; when
+    /// `rejected_statements` is above zero the bundle digests describe more
+    /// than is served, and `partial` is `true`.
     pub graph: Value,
     /// `{ready, generation, qualification}` for the HNSW artifact. The
     /// qualification block is the ADR-137 closeout surface: effective
@@ -65,6 +77,12 @@ pub struct HealthResponse {
     /// this node's judgement of that promise against its clock (ADR-141). A
     /// generation with no promise reports `stale: false, stale_after: null` —
     /// it cannot have broken a promise it never made.
+    ///
+    /// A third key, `partial`, is `true` when the graph store left any
+    /// statement of the bundle's Turtle out for an invalid term
+    /// (`graph.rejected_statements > 0`): the `content_digest` and
+    /// `ontology_digest` here still name the WHOLE bundle, and the graph
+    /// served is a subset, whose own digest is `graph.served_graph_digest`.
     pub generation: Value,
     /// The activated bundle: its immutable identity, its lifecycle phase, and
     /// how the disk currently compares to it.
@@ -76,6 +94,29 @@ pub struct HealthResponse {
     pub injection_policy: InjectionPolicyBlock,
     pub serving: ServingBlock,
     pub confidence: ConfidenceStats,
+    /// The ontology producer this build pins and whether ontomark's
+    /// private-name conformance test is active for it
+    /// ([`crate::producer::ProducerStatus`]). `null` from a node built before
+    /// the field existed.
+    #[serde(default)]
+    pub producer: Option<crate::producer::ProducerStatus>,
+    /// Whether `POST /loom/attest` is open to the network: `true` when signers
+    /// and caller tokens are both off while the listener is not on loopback,
+    /// `false` otherwise. A plain boolean on purpose: this route needs no
+    /// token, so it names no setting, no bind address and no consequence (the
+    /// detailed sentence is in the start-up log). `false` also reads for a
+    /// reverse proxy forwarding to a loopback bind, where the route is in fact
+    /// reachable. `null` from a node built before the field existed. Before
+    /// 2026-12-21 this was an object `{"open_to_network", "reason"}`. See
+    /// `docs/auth-and-signed-attest.md`.
+    #[serde(default)]
+    pub attest_exposure: Option<bool>,
+    /// Whether the nightly promotion refused the corpus's newest revision, so that
+    /// the installed generation stays: `null` when this node cannot tell. How often
+    /// and why are in the authenticated `GET /loom/generation` under `nightly`
+    /// ([`crate::nightly::NightlyStatus`]).
+    #[serde(default)]
+    pub nightly_refused: Option<bool>,
 }
 
 fn default_status() -> String {
@@ -125,6 +166,73 @@ pub struct ServingBundleBlock {
     pub disk_matches_loaded: bool,
 }
 
+/// The most characters of a left-out statement, or of the reason a graph was
+/// refused, that `GET /loom/generation` carries.
+const MAX_STATEMENT_CHARS: usize = 300;
+
+/// `text`, cut to [`MAX_STATEMENT_CHARS`] characters and `...` when it is longer.
+fn shortened(text: &str) -> String {
+    match text.char_indices().nth(MAX_STATEMENT_CHARS) {
+        Some((end, _)) => format!("{}...", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// The most characters of the ontology's version IRI that `/health` carries. The
+/// producer's own (`<ontology>/sha256-12-<hex>`) is far shorter.
+const MAX_VERSION_CHARS: usize = 200;
+
+/// An IRI out of the corpus for a route that needs no token: letters, digits and
+/// `-._~:/?#@%=&+` only, any other character as `_`, cut to
+/// [`MAX_VERSION_CHARS`] and `...`.
+fn public_iri(iri: &str) -> String {
+    let mut out: String = iri
+        .chars()
+        .take(MAX_VERSION_CHARS)
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || "-._~:/?#@%=&+".contains(c) => c,
+            _ => '_',
+        })
+        .collect();
+    if iri.chars().nth(MAX_VERSION_CHARS).is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
+/// The graph status for a route that needs no token: counts, never the text of a
+/// statement, and the version IRI bounded ([`public_iri`]). All of it comes from
+/// the corpus, and nothing bounds its length there.
+fn public_graph(graph: &GraphStatus) -> Value {
+    let mut value = super::to_value(graph);
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("rejected");
+        if let Some(iri) = &graph.version_iri {
+            fields.insert("version_iri".to_owned(), json!(public_iri(iri)));
+        }
+        if graph.error.is_some() {
+            fields.insert(
+                "error".to_owned(),
+                json!("the graph store did not load; GET /loom/generation says why"),
+            );
+        }
+    }
+    value
+}
+
+/// What the graph store left out or refused, shortened, for the authenticated
+/// `GET /loom/generation`. The store keeps a handful of samples; the promotion
+/// record carries every statement in full.
+pub(super) fn left_out(graph: &GraphStatus) -> Value {
+    json!({
+        "rejected_statements": graph.rejected_statements,
+        "partial": graph.partial,
+        "rejected": graph.rejected.iter().map(|s| shortened(s)).collect::<Vec<_>>(),
+        "error": graph.error.as_deref().map(shortened),
+        "version_iri": graph.version_iri.as_deref().map(shortened),
+    })
+}
+
 pub(super) async fn health(State(st): State<AppState>) -> Response {
     let backend_configured = !st.config.backend_url.is_empty();
     // `backend_reachable` is null when there is no backend (Python parity).
@@ -152,12 +260,16 @@ pub(super) async fn health(State(st): State<AppState>) -> Response {
     });
 
     let identity = st.generation.reported_identity();
+    let graph = st.graph.status();
     let mut generation = super::to_value(&identity.generation);
     if let Some(obj) = generation.as_object_mut() {
         obj.insert(
             "stale".to_owned(),
             json!(crate::bundle::generation_is_stale(&identity.generation)),
         );
+        // The bundle's digests name the whole bundle; when the graph store left
+        // statements out, the generation is served in part, and says so.
+        obj.insert("partial".to_owned(), json!(graph.partial));
     }
     let serving_bundle = ServingBundleBlock {
         disk_generation: super::to_value(&st.generation.disk_generation()),
@@ -179,7 +291,7 @@ pub(super) async fn health(State(st): State<AppState>) -> Response {
         backend,
         backend_reachable,
         index_classes: st.retriever.class_count(),
-        graph: super::to_value(&st.graph.status()),
+        graph: public_graph(&graph),
         semantic,
         generation,
         serving_bundle,
@@ -199,6 +311,9 @@ pub(super) async fn health(State(st): State<AppState>) -> Response {
             semantic_min_inject: st.config.semantic_min_inject,
         },
         confidence: st.confidence.snapshot(),
+        producer: Some(crate::producer::ProducerStatus::current()),
+        attest_exposure: Some(st.attest_exposure().open_to_network),
+        nightly_refused: crate::nightly::NightlyStatus::read(&st.config).refused,
     })
     .into_response()
 }

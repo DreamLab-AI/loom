@@ -126,6 +126,24 @@ pub struct Config {
     /// `LOOM_ATTEST_SIGNERS` (unset). Comma-separated 64-hex Nostr public keys
     /// whose signed kind-31403 decision `POST /loom/attest` then demands.
     pub attest_signers: Option<String>,
+    /// `LOOM_ATTEST_EXPIRY_CALLERS` (unset). Comma-separated caller names from
+    /// the token file that may record an UNSIGNED `expired` outcome while
+    /// `LOOM_ATTEST_SIGNERS` is set. Unset, every unsigned expiry is refused,
+    /// as it was before 2026-12-20; with caller tokens off it is refused
+    /// whatever this says. See `docs/auth-and-signed-attest.md`.
+    pub attest_expiry_callers: Option<String>,
+    /// `LOOM_ATTEST_REQUESTERS` (unset). Comma-separated 64-hex Nostr public
+    /// keys that may have signed a case request (kind 31402). Set, a request
+    /// signed by any other key is refused, with a decision
+    /// (`requester_not_allowed`) or an expiry (`expiry_requester_not_allowed`).
+    /// Unset, the signer of a request is not checked and no case is ever
+    /// reported with `authority: "ledger"`. See `docs/auth-and-signed-attest.md`.
+    pub attest_requesters: Option<String>,
+    /// `LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER` (unset). For development only: `1`
+    /// lets `authority: "ledger"` be given while `LOOM_ATTEST_REQUESTERS` is
+    /// unset, whoever signed the request. Any value but `1` or `0` stops the
+    /// process.
+    pub insecure_dev_trust_any_requester: Option<String>,
 }
 
 impl Config {
@@ -169,6 +187,11 @@ impl Config {
             auth_tokens_file: env_opt_string("LOOM_AUTH_TOKENS_FILE"),
             cors_origins: env_opt_string("LOOM_CORS_ORIGINS"),
             attest_signers: env_opt_string("LOOM_ATTEST_SIGNERS"),
+            attest_expiry_callers: env_opt_string("LOOM_ATTEST_EXPIRY_CALLERS"),
+            attest_requesters: env_opt_string("LOOM_ATTEST_REQUESTERS"),
+            insecure_dev_trust_any_requester: env_opt_string(
+                "LOOM_INSECURE_DEV_TRUST_ANY_REQUESTER",
+            ),
         }
     }
 
@@ -216,6 +239,9 @@ impl Default for Config {
             auth_tokens_file: None,
             cors_origins: None,
             attest_signers: None,
+            attest_expiry_callers: None,
+            attest_requesters: None,
+            insecure_dev_trust_any_requester: None,
         }
     }
 }

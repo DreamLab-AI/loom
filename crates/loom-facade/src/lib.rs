@@ -19,6 +19,8 @@ pub mod fusion;
 pub mod jev;
 pub mod mcp_host;
 pub mod mirror;
+pub mod nightly;
+pub mod producer;
 pub mod promote;
 pub mod reload;
 pub mod routes;
@@ -149,6 +151,24 @@ fn with_bundle_prose(
     )))
 }
 
+/// Log what the graph store loaded: its size, or why it is disabled, and any
+/// statements it left out for an invalid term.
+fn log_graph_status(s: &loom_domain::GraphStatus) {
+    if s.available {
+        tracing::info!(triples = s.triples, files = ?s.loaded_files, "graph store loaded");
+        if s.rejected_statements > 0 {
+            tracing::warn!(
+                count = s.rejected_statements,
+                first = ?s.rejected,
+                served_graph_digest = ?s.served_graph_digest,
+                "graph store left out statements with invalid terms: the generation is served in part"
+            );
+        }
+    } else {
+        tracing::warn!(error = ?s.error, "graph store DISABLED (fail-open → lexical)");
+    }
+}
+
 /// [`try_app_state_from_env`] over an explicit [`Config`].
 ///
 /// # Errors
@@ -199,14 +219,8 @@ pub fn try_app_state(config: Config) -> Result<AppState, loom_domain::BundleErro
 
     // --- graph (accelerator) — fail-open; report availability.
     let graph = OxigraphStore::load(config.data_dir());
-    {
-        let s = graph.status();
-        if s.available {
-            tracing::info!(triples = s.triples, files = ?s.loaded_files, "graph store loaded");
-        } else {
-            tracing::warn!(error = ?s.error, "graph store DISABLED (fail-open → lexical)");
-        }
-    }
+    log_graph_status(&graph.status());
+    producer::warn_if_unchecked();
 
     // --- semantic (accelerator, gated) — fail-open; report QUALIFICATION.
     // Readiness now means "passed the artefact contract", not "opened": a

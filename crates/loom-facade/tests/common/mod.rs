@@ -154,6 +154,7 @@ pub fn generation_with_id(id: &str) -> Generation {
         class_count: None,
         content_digest: None,
         page_count: None,
+        ontology_digest: None,
         vocabulary_version: None,
         stale_after: None,
     }
@@ -194,6 +195,9 @@ pub struct TestEnvBuilder {
     security: Option<loom_facade::Security>,
     auth_tokens_file: Option<String>,
     attest_signers: Option<String>,
+    attest_requesters: Option<String>,
+    facade_bind: Option<String>,
+    retained_bundles_dir: Option<String>,
     graph_limits: Option<QueryLimits>,
 }
 
@@ -221,6 +225,9 @@ impl TestEnvBuilder {
             security: None,
             auth_tokens_file: None,
             attest_signers: None,
+            attest_requesters: None,
+            facade_bind: None,
+            retained_bundles_dir: None,
             graph_limits: None,
         }
     }
@@ -242,6 +249,26 @@ impl TestEnvBuilder {
     /// Set `LOOM_ATTEST_SIGNERS` in the config WITHOUT loading it.
     pub fn with_unloaded_attest_signers(mut self, list: &str) -> Self {
         self.attest_signers = Some(list.to_owned());
+        self
+    }
+
+    /// Set `LOOM_ATTEST_REQUESTERS` in the config WITHOUT loading it.
+    pub fn with_unloaded_attest_requesters(mut self, list: &str) -> Self {
+        self.attest_requesters = Some(list.to_owned());
+        self
+    }
+
+    /// Set `LOOM_FACADE_BIND` in the config (the router is built in memory;
+    /// this is only what `/health` reports on).
+    pub fn with_facade_bind(mut self, bind: &str) -> Self {
+        self.facade_bind = Some(bind.to_owned());
+        self
+    }
+
+    /// Set `LOOM_RETAINED_BUNDLES_DIR`: where the nightly keeps its bundles and
+    /// writes what it refused.
+    pub fn with_retained_bundles_dir(mut self, dir: &std::path::Path) -> Self {
+        self.retained_bundles_dir = Some(dir.to_string_lossy().into_owned());
         self
     }
 
@@ -412,6 +439,12 @@ impl TestEnvBuilder {
                 .unwrap_or_else(|| Config::default().ledger_path),
             auth_tokens_file: self.auth_tokens_file.clone(),
             attest_signers: self.attest_signers.clone(),
+            attest_requesters: self.attest_requesters.clone(),
+            facade_bind: self
+                .facade_bind
+                .clone()
+                .unwrap_or_else(|| Config::default().facade_bind),
+            retained_bundles_dir: self.retained_bundles_dir.clone(),
             ..Config::default()
         };
 

@@ -98,8 +98,14 @@ impl ToolHost for AppState {
         if !self.semantic.is_ready() {
             degraded.push("semantic-hnsw".to_owned());
         }
-        if !self.graph.status().available {
+        let graph = self.graph.status();
+        if !graph.available {
             degraded.push("graph".to_owned());
+        }
+        // The graph store left statements out for an invalid term: what it
+        // serves is a subset of the bundle its digests name.
+        if graph.partial {
+            degraded.push("graph-partial".to_owned());
         }
         // A stale generation is still served (ADR-141): the manifest names it
         // so an agent can weigh an answer's age, exactly as it weighs a missing
