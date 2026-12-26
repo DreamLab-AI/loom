@@ -16,6 +16,8 @@ Use it to ground an assistant in a curated vocabulary, inspect relationships wit
 
 For private, replayable episode and dataset queries, see [grounded-task](tools/grounded-task/README.md).
 
+**Trace an answer back to the corpus.** Find a class by its title or an alias, inspect its neighbours with read-only SPARQL and replay the evidence for a private analysis against the same ontology generation. Query deadlines, concurrency limits and checks on query structure bound the work each request can consume.
+
 ## Quickstart
 
 Clone the repository and inspect its build requirements before compiling. The workspace declares Rust 1.89; the [task runner](justfile) defines the feature-plane and dependency checks. Some adapters use sibling source dependencies: consult [`Cargo.toml`](Cargo.toml) and the [build architecture](docs/design/RUST-ARCHITECTURE.md) rather than treating this as a self-contained `cargo install` package.
