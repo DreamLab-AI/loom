@@ -18,6 +18,18 @@ For private, replayable episode and dataset queries, see [grounded-task](tools/g
 
 **Trace an answer back to the corpus.** Find a class by its title or an alias, inspect its neighbours with read-only SPARQL and replay the evidence for a private analysis against the same ontology generation. Query deadlines, concurrency limits and checks on query structure bound the work each request can consume.
 
+## Investigate an unexpected answer
+
+Suppose a model includes thermometers in a list of cameras. Keep the original question, generation identifier and serving policy. Use the [tool interface](#use-the-serving-interface) to resolve both classes, inspect their neighbours and look for a path between them.
+
+| What you find | What to do next |
+|---|---|
+| A parent link in the corpus supports the answer | Take the path and source notes to the author. Repeating the prompt will still retrieve the same premise. |
+| The graph looks right but the supplied context misses the class | Compare the selected slice with a direct lookup on the same generation. Check aliases and retrieval limits. |
+| The context contains the right distinction | Hold that context fixed while comparing model responses. Record whether the request used passthrough. |
+
+For a private analysis, keep the [grounded task](tools/grounded-task/README.md) inputs with the evidence. Replay checks what the run used. A reviewer still has to assess the premise.
+
 ## Quickstart
 
 Clone the repository and inspect its build requirements before compiling. The workspace declares Rust 1.89; the [task runner](justfile) defines the feature-plane and dependency checks. Some adapters use sibling source dependencies: consult [`Cargo.toml`](Cargo.toml) and the [build architecture](docs/design/RUST-ARCHITECTURE.md) rather than treating this as a self-contained `cargo install` package.
