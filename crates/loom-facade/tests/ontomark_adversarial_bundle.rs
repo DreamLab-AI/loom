@@ -3,9 +3,8 @@
 //!
 //! `tests/fixtures/ontomark-adversarial/` is ontomark's
 //! `conformance/adversarial/`, vendored by hash: [`MANIFEST_SHA256`] pins its
-//! `SHA256SUMS`, which lists every other file. It is an early copy, taken before
-//! the bundle was released and without its lists of artefact hashes. To
-//! re-vendor, copy the directory from a newer ontomark, check it with
+//! `SHA256SUMS`, which lists every other file. It is the copy in ontomark's tag
+//! v0.17.2 (bundle contract 4). To re-vendor, copy the directory from a newer ontomark, check it with
 //! `sha256sum --check --strict SHA256SUMS`, and update the pin.
 //!
 //! The test builds the corpus the way the nightly does (`--vault all`, public
@@ -17,26 +16,21 @@
 //! the fixture's public and private names. It requires that:
 //!
 //! * the served classes are exactly the contract's public classes;
-//! * no response carries an identity the contract says is never exported;
+//! * no response carries a private page's IRI or any of its own content;
+//! * a private page's name or slug is served only inside a sentence the contract
+//!   lists as published as written, or a public page's title;
+//! * without the owner's permission for a name the pinned ontomark refuses the
+//!   build. (A local preview, which skips that refusal, is marked
+//!   `"publishable": false`; the nightly never makes one, and nothing here holds
+//!   that the Loom refuses one installed by hand.)
 //! * `/health` reports the generation's ontology digest, and the served
 //!   ontology's `owl:versionIRI` agreeing with it.
 //!
-//! While the pin is 0.16.0, `/health` reports `producer.private_name_conformance_active:
-//! false` with a warning, and the service warns at start-up
-//! (`loom_facade::producer`); the last test here holds those claims to this
-//! file. The re-vendoring checklist for the next ontomark release is in
-//! `docs/published-generation-reload.md` ("When ontomark releases").
-//!
-//! One test waits for an ontomark release after 0.16.0 and is ignored:
-//! `no_read_path_exports_a_private_name`. 0.16.0 publishes a source `locator`
-//! naming a private page as written, and it writes a source URL containing `[`
-//! unencoded. In this fixture the two meet on one source: the graph store leaves
-//! that source's annotation out for its address, and the private name goes with
-//! it. So the ignored test would pass today, for the wrong reason, and must not
-//! be un-ignored on the strength of that. The test after it puts the locator on
-//! an address that loads and pins the leak. At the next ontomark release bump the
-//! workspace `ontomark-compile` and `ontomark-profile-estate` and remove the
-//! `#[ignore]`.
+//! `/health` says whether the private-name test runs for the pinned producer
+//! (`producer.private_name_conformance_active`, `loom_facade::producer`); the
+//! last test here holds that claim to this file. What to change at the next
+//! ontomark release is in `docs/published-generation-reload.md` ("When ontomark
+//! releases").
 
 // Prose names ontomark, VisionFlow and file names verbatim.
 #![allow(clippy::doc_markdown)]
@@ -109,6 +103,23 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// Every IRI of a page the contract says is not public.
+fn private_identities() -> BTreeSet<String> {
+    private_pages("iris")
+}
+
+/// The strings under `field` of every private page in the contract.
+fn private_pages(field: &str) -> BTreeSet<String> {
+    let found: BTreeSet<String> = contract()["private_pages"]
+        .as_array()
+        .expect("private_pages")
+        .iter()
+        .flat_map(|page| strings(&page[field]))
+        .collect();
+    assert!(!found.is_empty(), "the contract lists no {field}");
+    found
+}
+
 /// A built generation of the fixture and the state serving it.
 struct Served {
     _dir: tempfile::TempDir,
@@ -122,27 +133,17 @@ impl Served {
     }
 }
 
-/// Build the fixture with the pinned ontomark and serve its `data/`.
-fn served() -> Served {
-    served_after(|_| ())
-}
-
-/// [`served`], with `edit` applied to the copy of the vault that is built (the
-/// vendored files are pinned and never change).
-fn served_after(edit: impl FnOnce(&Path)) -> Served {
+/// Build the vault at `repo` into `out` with the pinned ontomark, the way the
+/// nightly does.
+fn build_fixture(repo: &Path, out: &Path) -> anyhow::Result<()> {
     use ontomark_compile::build::{self, Scope};
     use ontomark_compile::input::vocabulary::Vocabulary;
 
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    copy_tree(&bundle().join("vault"), &repo);
-    edit(&repo);
-    let out = dir.path().join("out");
     let build_contract = &contract()["build"];
     let options = build::Options {
         vault_root: repo.join("knowledge"),
-        out: out.clone(),
-        repo_root: repo.clone(),
+        out: out.to_path_buf(),
+        repo_root: repo.to_path_buf(),
         with_markdown_mirror: false,
         generated_at: Some(build_contract["generated_at"].as_str().unwrap().to_owned()),
         source: Some((
@@ -153,6 +154,7 @@ fn served_after(edit: impl FnOnce(&Path)) -> Served {
         publish_out: None,
         with_working_publish: true,
         redact_private_links: None,
+        private_names_local_preview: false,
         scope: Scope::Public,
         certificate_out: None,
     };
@@ -162,8 +164,24 @@ fn served_after(edit: impl FnOnce(&Path)) -> Served {
         &ontomark_profile_estate::profile(),
         &vocab,
         &ontomark_compile::whelk::WhelkEl,
-    )
-    .expect("the pinned ontomark builds the fixture");
+    )?;
+    Ok(())
+}
+
+/// Build the fixture with the pinned ontomark and serve its `data/`.
+fn served() -> Served {
+    served_after(|_| ())
+}
+
+/// [`served`], with `plant` applied to the built `data/` once its marker is
+/// checked and before the graph and the index are read: a leak the build would
+/// have had to make.
+fn served_after(plant: impl FnOnce(&Path)) -> Served {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    copy_tree(&bundle().join("vault"), &repo);
+    let out = dir.path().join("out");
+    build_fixture(&repo, &out).expect("the pinned ontomark builds the fixture");
 
     let data = out.join("data");
     let index_path = data.join("scaffold-index.json");
@@ -184,6 +202,7 @@ fn served_after(edit: impl FnOnce(&Path)) -> Served {
         bundle.identity().atomicity_verified,
         "the ontomark marker attests the served directory"
     );
+    plant(&data);
     let retriever = LexicalRetriever::load(Some(&config.index_path))
         .expect("scaffold index loads")
         .with_prose(loom_scaffold::prose::load_prose(Path::new(
@@ -285,28 +304,26 @@ fn scan(answers: &mut Vec<Answer>, route: String, body: Value) {
 /// Every read path, asked for every public and private name the fixture has.
 #[allow(clippy::too_many_lines)] // one flat list of requests reads best
 async fn every_read(served: &Served) -> Vec<Answer> {
-    let names = [
-        "Hidden Prototype",
-        "Private Diary",
-        "Held Scratch",
-        "Public Anchor",
-        "Carrier Synonym",
-        "Successor Name",
-        "Original Name",
-        "Adversarial Root",
-        "Visibility Split",
-        "Prototype",
-    ];
-    let private_iris: Vec<String> = strings(&contract()["never_exported"]["identities"])
-        .into_iter()
-        .collect();
+    let mut names: Vec<String> = private_pages("names").into_iter().collect();
+    names.extend(
+        [
+            "Public Anchor",
+            "Carrier Synonym",
+            "Successor Name",
+            "Original Name",
+            "Adversarial Root",
+            "Prototype",
+        ]
+        .map(str::to_owned),
+    );
+    let private_iris: Vec<String> = private_identities().into_iter().collect();
     let mut answers = Vec::new();
 
     for path in ["/health", "/loom/generation", "/generation", "/v1/models"] {
         let (_, body) = call(served.router(), "GET", path, None).await;
         scan(&mut answers, path.to_owned(), body);
     }
-    for name in names {
+    for name in names.iter().map(String::as_str) {
         for path in ["/loom/scaffold", "/scaffold"] {
             let (_, body) = call(
                 served.router(),
@@ -398,18 +415,54 @@ async fn every_read(served: &Served) -> Vec<Answer> {
     answers
 }
 
+/// Whether `text` holds `needle` as a whole: `urn:ngm:class:tidewell` is not in
+/// `urn:ngm:class:tidewell-index`, nor `AI` in `MAIL`.
+fn holds(text: &str, needle: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    text.match_indices(needle).any(|(at, _)| {
+        !text[..at].chars().next_back().is_some_and(part)
+            && !text[at + needle.len()..].chars().next().is_some_and(part)
+    })
+}
+
+/// Every string in `value`, object keys included.
+fn atoms(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| atoms(v, out)),
+        Value::Object(map) => {
+            for (key, v) in map {
+                out.push(key.clone());
+                atoms(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Each `route: needle` where a scanned answer carries one of `needles`.
 fn leaks(answers: &[Answer], needles: &BTreeSet<String>) -> Vec<String> {
-    let mut found = Vec::new();
+    leaks_outside(answers, needles, str::to_owned)
+}
+
+/// [`leaks`], looking at what `rest` leaves of each string.
+fn leaks_outside(
+    answers: &[Answer],
+    needles: &BTreeSet<String>,
+    rest: impl Fn(&str) -> String,
+) -> Vec<String> {
+    let mut found = BTreeSet::new();
     for answer in answers {
-        let text = answer.scanned().to_string();
-        for needle in needles {
-            if text.contains(needle.as_str()) {
-                found.push(format!("{}: {needle}", answer.route));
+        let mut texts = Vec::new();
+        atoms(&answer.scanned(), &mut texts);
+        for text in texts {
+            let text = rest(&text);
+            for needle in needles.iter().filter(|n| holds(&text, n)) {
+                found.insert(format!("{}: {needle}", answer.route));
             }
         }
     }
-    found
+    found.into_iter().collect()
 }
 
 /// The tool's own result object (`structuredContent.result`).
@@ -458,9 +511,7 @@ async fn the_loom_serves_exactly_the_public_classes() {
             "a public class is not served: {entry}"
         );
     }
-    let private: Vec<String> = strings(&contract()["never_exported"]["identities"])
-        .into_iter()
-        .collect();
+    let private: Vec<String> = private_identities().into_iter().collect();
     let resolved = mcp(&served, "loom.resolve", &json!({ "iris": private })).await;
     for entry in tool_result(&resolved)["requested"]
         .as_array()
@@ -478,10 +529,7 @@ async fn the_loom_serves_exactly_the_public_classes() {
 async fn no_read_path_exports_a_private_identity() {
     let served = served();
     let answers = every_read(&served).await;
-    let found = leaks(
-        &answers,
-        &strings(&contract()["never_exported"]["identities"]),
-    );
+    let found = leaks(&answers, &private_identities());
     assert!(
         found.is_empty(),
         "private identities leave the Loom:\n{}",
@@ -499,71 +547,116 @@ async fn no_read_path_exports_a_private_identity() {
     }
 }
 
+/// Where an answer carries a private page's own content, or its name or slug
+/// outside the text the contract publishes as written.
+///
+/// Names are compared in their own letter case: ontomark only warns about
+/// another one.
+fn private_text(answers: &[Answer]) -> Vec<String> {
+    let contract = contract();
+    let mut allowed: Vec<String> = Vec::new();
+    for (list, field) in [("free_text", "text"), ("public_titles", "title")] {
+        for entry in contract[list].as_array().expect(list) {
+            allowed.push(entry[field].as_str().expect(field).to_owned());
+        }
+    }
+    allowed.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let rest = |s: &str| {
+        allowed
+            .iter()
+            .fold(s.to_owned(), |s, text| s.replace(text.as_str(), "\u{0}"))
+    };
+    let mut names = private_pages("names");
+    names.extend(private_pages("slugs"));
+    let mut found = leaks(answers, &private_pages("content"));
+    found.extend(leaks_outside(answers, &names, rest));
+    found
+}
+
+/// Nothing a private page says of itself is served, and its name is served only
+/// where the contract says a public page's own text has it.
 #[tokio::test]
-#[ignore = "says nothing under ontomark 0.16.0: that release publishes a source `locator` \
-            naming a private page (vc:sourceLocator), but the fixture's only such locator is on an \
-            address that does not parse, so the graph store leaves it out and the name with it. \
-            The leak itself is pinned by the test below; un-ignore with the ontomark bump"]
 async fn no_read_path_exports_a_private_name() {
     let served = served();
-    assert!(
-        served.state.graph.status().available,
-        "the graph must load for this test to mean anything"
-    );
-    let answers = every_read(&served).await;
-    let found = leaks(&answers, &strings(&contract()["never_exported"]["text"]));
-    assert!(
-        found.is_empty(),
-        "private names leave the Loom:\n{}",
-        found.join("\n")
-    );
-}
-
-/// The leak the ignored test above is about, where it can be seen.
-///
-/// In the fixture the locator naming a private page sits on the one source whose
-/// address does not parse, so the graph store leaves the whole annotation out
-/// and the name with it: the ignored test then finds nothing, whatever ontomark
-/// does. Here the same locator is on an address that loads.
-///
-/// ontomark 0.16.0 publishes it as written and the Loom serves it over SPARQL.
-/// This test says so while `producer::PRIVATE_NAME_CONFORMANCE_ACTIVE` is
-/// `false`, so nobody can read the ignored test's silence as safety; it fails as
-/// soon as the pinned ontomark stops publishing the name, and once the constant
-/// is `true` it requires that nothing leaks.
-#[tokio::test]
-async fn a_private_name_in_the_locator_of_a_loadable_source_leaks_exactly_while_we_say_so() {
-    use loom_facade::producer::PRIVATE_NAME_CONFORMANCE_ACTIVE;
-
-    let served = served_after(|repo| {
-        let page = repo.join("knowledge/Public Anchor.md");
-        let text = std::fs::read_to_string(&page).unwrap();
-        let mended = text.replace("author[0]=17", "author=17");
-        assert_ne!(text, mended, "the fixture's bad address moved");
-        assert!(mended.contains("author=17', rel: reference, locator: 'the passage on Hidden"));
-        std::fs::write(&page, mended).unwrap();
-    });
     let status = served.state.graph.status();
     assert!(status.available, "{:?}", status.error);
-    assert_eq!(status.rejected_statements, 0, "nothing hides the locator");
+    assert_eq!(status.rejected_statements, 0, "nothing hides a name");
     let answers = every_read(&served).await;
-    let found = leaks(&answers, &strings(&contract()["never_exported"]["text"]));
-    let expected: &[&str] = if PRIVATE_NAME_CONFORMANCE_ACTIVE {
-        &[]
-    } else {
-        &[
-            "/loom/sparql: Hidden Prototype",
-            "/sparql: Hidden Prototype",
-            "loom.sparql: Hidden Prototype",
-        ]
-    };
-    assert_eq!(found, expected, "the private names that leave the Loom");
+    let found = private_text(&answers);
+    assert!(
+        found.is_empty(),
+        "private names or content leave the Loom:\n{}",
+        found.join("\n")
+    );
+    // The scan sees names at all: the allowed ones are served as written.
+    assert!(
+        leaks(&answers, &private_pages("names"))
+            .contains(&"/loom/sparql: Hidden Prototype".to_owned()),
+        "no answer holds an allowed name, so the scan above says nothing"
+    );
 }
 
-// No longer ignored: ontomark 0.16.0 writes one source URL with an unencoded
-// `[` here, and the graph store now leaves the statements naming it out
-// (named in `rejected`) instead of refusing ontology.ttl. Once a release carrying
-// that release is pinned, nothing is left out.
+/// The scan above finds a leak in each shape it could take: a bare label in the
+/// graph, a slug among an entry's relations, and a slug or a name in its text.
+#[tokio::test]
+async fn a_planted_private_name_is_found_on_every_path_that_serves_it() {
+    let anchor = "https://narrativegoldmine.com/class/public-anchor";
+    for bare in ["Hidden Prototype", "soundcheck", "AI"] {
+        let served = served_after(|data| {
+            let path = data.join("ontology.ttl");
+            let ttl = std::fs::read_to_string(&path).unwrap();
+            let label = format!(
+                "\n<{anchor}> <http://www.w3.org/2004/02/skos/core#altLabel> \"{bare}\" .\n"
+            );
+            std::fs::write(&path, ttl + &label).unwrap();
+        });
+        let found = private_text(&every_read(&served).await);
+        for route in ["/loom/sparql", "/sparql", "loom.sparql"] {
+            let leak = format!("{route}: {bare}");
+            assert!(found.contains(&leak), "{leak} is missed: {found:?}");
+        }
+    }
+
+    let served = served_after(|data| {
+        let path = data.join("scaffold-index.json");
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entry = &mut index["classes"]["public-anchor"];
+        assert!(entry.is_object(), "the index has the public anchor");
+        entry["rel"]["requires"] = json!(["private-diary"]);
+        let text = entry["d"].as_str().expect("a definition").to_owned();
+        entry["d"] = json!(format!("{text} See hidden-prototype and Held Scratch."));
+        std::fs::write(&path, index.to_string()).unwrap();
+    });
+    let found = private_text(&every_read(&served).await);
+    for needle in ["private-diary", "hidden-prototype", "Held Scratch"] {
+        assert!(
+            found.iter().any(|f| f.ends_with(&format!(": {needle}"))),
+            "{needle} is missed: {found:?}"
+        );
+    }
+}
+
+/// The permission is what publishes a name: without the owner's list the pinned
+/// ontomark refuses the build and writes nothing for the Loom to load.
+#[test]
+fn a_private_name_the_owner_does_not_allow_refuses_the_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    copy_tree(&bundle().join("vault"), &repo);
+    std::fs::remove_file(repo.join("ontology/allowed-private-names.yaml")).unwrap();
+    let out = dir.path().join("out");
+    let error = build_fixture(&repo, &out).expect_err("a name nobody allowed is refused");
+    let error = format!("{error:#}");
+    assert!(error.contains("PRIVATE_NAME_IN_PUBLIC_TEXT"), "{error}");
+    assert!(
+        !out.join("data/.generation.json").exists(),
+        "a refused build leaves no generation"
+    );
+}
+
+// ontomark percent-encodes the source URL with a `[` in this fixture, so the
+// graph store leaves nothing out. (0.16.0 wrote it as it was, and the store left
+// out the seven statements that named it.)
 #[tokio::test]
 async fn the_graph_serves_exactly_the_public_classes_and_the_version_iri() {
     let served = served();
@@ -573,19 +666,7 @@ async fn the_graph_serves_exactly_the_public_classes_and_the_version_iri() {
         "the graph store refused the build: {:?}",
         status.error
     );
-    assert!(
-        status
-            .rejected
-            .iter()
-            .all(|r| r.contains("invalid IRI") && r.contains('[')),
-        "only the unencoded-bracket source URL and its axiom annotation may be left out: {:?}",
-        status.rejected
-    );
-    // The URL appears twice: as the class's `dc:source` and as the
-    // `owl:annotatedTarget` of the axiom annotation that carries its locator.
-    // The annotation is left out as a unit (its type, property, source,
-    // target, locator and relation), never in part: seven statements.
-    assert_eq!(status.rejected_statements, 7, "{:?}", status.rejected);
+    assert_eq!(status.rejected_statements, 0, "{:?}", status.rejected);
     let (code, body) = call(
         served.router(),
         "POST",
@@ -605,19 +686,12 @@ async fn the_graph_serves_exactly_the_public_classes_and_the_version_iri() {
     assert_eq!(got, strings(&contract()["public"]["class_iris"]));
     let digest = marker_digest(&served);
     let (_, health) = call(served.router(), "GET", "/health", None).await;
-    // The generation is marked partial, with the exact count and the digest of
-    // the graph that is served (not the bundle's `ontology_digest`).
-    assert_eq!(health["graph"]["rejected_statements"], 7, "{health}");
-    assert_eq!(health["graph"]["partial"], true, "{health}");
-    assert_eq!(health["generation"]["partial"], true, "{health}");
-    let served_digest = health["graph"]["served_graph_digest"]
-        .as_str()
-        .expect("/health carries the served graph's digest");
-    assert!(served_digest.starts_with("sha256:"), "{served_digest}");
-    assert!(!served_digest.contains(&digest), "{served_digest} {digest}");
+    // The whole graph is served, and nothing says otherwise.
+    assert_ne!(health["graph"]["partial"], true, "{health}");
+    assert_ne!(health["generation"]["partial"], true, "{health}");
     let manifest = mcp(&served, "loom.manifest", &json!({})).await;
     let degraded = manifest["result"]["structuredContent"]["result"]["degraded"].to_string();
-    assert!(degraded.contains("graph-partial"), "{degraded}");
+    assert!(!degraded.contains("graph-partial"), "{degraded}");
     assert_eq!(
         health["graph"]["version_iri"],
         format!("{ONTOLOGY_IRI}/{digest}"),
@@ -686,7 +760,7 @@ async fn health_reports_the_pinned_producer_and_whether_the_private_name_test_ru
     let served = served();
     let (_, health) = call(served.router(), "GET", "/health", None).await;
     let producer = &health["producer"];
-    assert_eq!(producer["ontomark_release"], "v0.16.0", "{producer}");
+    assert_eq!(producer["ontomark_release"], "v0.17.2", "{producer}");
     assert_eq!(producer["ontomark_compile"], ONTOMARK_COMPILE_PIN);
     assert_eq!(
         producer["adversarial_fixture_manifest_sha256"],

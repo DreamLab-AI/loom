@@ -392,32 +392,31 @@ That test holds these values to the test file and the workspace manifest
 (`health_reports_the_pinned_producer_and_whether_the_private_name_test_runs`), so they cannot
 drift from what is tested.
 
-Today (pin `v0.16.0`) the test is **not** active: 0.16.0 publishes a source `locator` naming a
-private page as written (`vc:sourceLocator`), so the Loom serves that text over SPARQL wherever the
-source's address loads. The ignored test would pass under 0.16.0 only because the fixture's one such
-locator is on an address that does not load, so do not un-ignore it for passing;
-`a_private_name_in_the_locator_of_a_loadable_source_leaks_exactly_while_we_say_so` pins the leak
-itself, and fails when a new ontomark stops it. The vendored fixture
-is an early copy (`SHA256SUMS` sha256 `cf8dba8c…112f`), from before ontomark's fail-closed
-visibility ruling.
+Today (pin `v0.17.2`) the test is active. Since 0.17 ontomark refuses to build a corpus whose public
+text holds the name of a private page, unless the corpus's owner allows that name in
+`ontology/allowed-private-names.yaml`; an allowed name is published as written. So the test holds
+three things over every read path it asks: no private page's IRI, nothing of its own content, and its
+name or slug only inside text the fixture's contract lists as published. A second test plants such
+leaks and holds that the scan finds them.
+`a_private_name_the_owner_does_not_allow_refuses_the_build` holds the refusal. The vendored fixture is
+the one in ontomark's tag `v0.17.2` (`SHA256SUMS` sha256 `d48640a9…9e56`, bundle contract 4).
 
 ### When ontomark releases (checklist)
 
-At the first ontomark release after 0.16.0 (the
-fail-closed visibility rule, the staged-frontmatter redaction, the identity-IRI refusal and the
-strict Turtle check), in one change:
+In one change:
 
-1. Pin it: `deploy/ontomark-release.env` (tag, asset sha256), and the workspace
-   `ontomark-compile` (and `ontomark-profile-estate`) in `Cargo.toml`; update
-   `loom_facade::producer::ONTOMARK_COMPILE_PIN`.
+1. Pin it: `deploy/ontomark-release.env` (tag, asset sha256), and the workspace `ontomark-compile`
+   and `ontomark-parse` in `Cargo.toml` and `ontomark-profile-estate` in `crates/loom-facade/Cargo.toml`;
+   update `loom_facade::producer::ONTOMARK_COMPILE_PIN`. The crates must be on crates.io: a GitHub
+   release does not put them there.
 2. Re-vendor the fixture: copy ontomark's `conformance/adversarial/` from that release tag over
    `crates/loom-facade/tests/fixtures/ontomark-adversarial/`, check it with
-   `sha256sum --check --strict SHA256SUMS`, and confirm `sha256sum SHA256SUMS` is the release's
-   digest. Set `producer::VENDORED_ADVERSARIAL_MANIFEST_SHA256` to it.
-   The released bundle is contract 3, under which free text is published as written: review what
-   the Loom's test reads from `never_exported` before you rely on it.
-3. Add the release to `deploy/ontomark-allowed.txt`, then remove the `#[ignore]` from `no_read_path_exports_a_private_name` and set
-   `producer::PRIVATE_NAME_CONFORMANCE_ACTIVE` to `true`; the health test fails until both move.
+   `sha256sum --check --strict SHA256SUMS`, and set `producer::VENDORED_ADVERSARIAL_MANIFEST_SHA256` to
+   the sha256 of `SHA256SUMS`. If the bundle's contract number moved, read its `README.md` before you
+   rely on what the Loom's test reads from `expected/inclusion.json`.
+   Regenerate `crates/loom-scaffold/tests/fixtures/ontomark-<release>-estate-small/` as its `PROVENANCE`
+   says, and rename the directory.
+3. Add the release to `deploy/ontomark-allowed.txt`. This can go first, on its own.
 4. Run `cargo test -p loom-facade --test ontomark_adversarial_bundle`; every test must pass with
    none ignored. Then rebuild and redeploy: `/health` should show
    `producer.private_name_conformance_active: true` and no `producer.warning`.

@@ -126,7 +126,7 @@ k256 = { version = "=0.14.0", default-features = false, features = ["schnorr"] }
 # reasoner a build needs) and the estate profile of the same release, then
 # serves the result through the real router.
 ontomark-compile = { workspace = true, features = ["whelk-el"] }
-ontomark-profile-estate = "=0.16.0"
+ontomark-profile-estate = "=0.17.0"
 
 [lints]
 workspace = true

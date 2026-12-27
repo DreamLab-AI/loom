@@ -31,19 +31,18 @@ const RELEASE_ENV: &str = include_str!("../../../deploy/ontomark-release.env");
 /// The `ontomark-compile` version the workspace manifest pins (the crate that
 /// reads the bundle). Kept equal to `Cargo.toml` by
 /// `tests/ontomark_adversarial_bundle.rs`.
-pub const ONTOMARK_COMPILE_PIN: &str = "0.16.0";
+pub const ONTOMARK_COMPILE_PIN: &str = "0.17.2";
 
 /// Whether `no_read_path_exports_a_private_name` runs (is not `#[ignore]`d)
-/// for the pinned producer. `false` while the pin is 0.16.0, which publishes
-/// a source locator naming a private page as written; the Loom then serves it
-/// wherever the source's address loads.
-pub const PRIVATE_NAME_CONFORMANCE_ACTIVE: bool = false;
+/// for the pinned producer. Since 0.17 ontomark refuses a private page's name in
+/// public text unless the corpus's owner allows it; the test holds that a name
+/// is served only there.
+pub const PRIVATE_NAME_CONFORMANCE_ACTIVE: bool = true;
 
 /// sha256 of the vendored fixture's `SHA256SUMS`
-/// (`tests/fixtures/ontomark-adversarial`): an early copy, from before the
-/// fail-closed visibility ruling of 20 December 2026.
+/// (`tests/fixtures/ontomark-adversarial`): the copy in ontomark v0.17.2.
 pub const VENDORED_ADVERSARIAL_MANIFEST_SHA256: &str =
-    "cf8dba8c5ab0c0c584862f2719436f233e086cb3cc0af20134da1d01c76a112f";
+    "d48640a97f9eb732ca6d4194834e08a4d176147a76debc39f09f14331a0a9e56";
 
 /// What `/health` reports as `producer`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -79,10 +78,8 @@ fn env_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 fn inactive_warning(release: Option<&str>) -> String {
     format!(
         "the private-name conformance test (no_read_path_exports_a_private_name) is not \
-         active for the pinned producer (ontomark {}, ontomark-compile {ONTOMARK_COMPILE_PIN}): \
-         that release publishes a source locator naming a private page (vc:sourceLocator), \
-         and the vendored adversarial fixture predates ontomark's fail-closed visibility \
-         ruling; re-vendor the fixture and remove the #[ignore] at the next ontomark release",
+         active for the pinned producer (ontomark {}, ontomark-compile {ONTOMARK_COMPILE_PIN}), \
+         so nothing here shows that a private page's name stays out of what the Loom serves",
         release.unwrap_or("release unknown")
     )
 }
