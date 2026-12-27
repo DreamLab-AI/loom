@@ -11,3 +11,4 @@
 # digest in the GitHub release of DreamLab-AI/ontomark, or its .sha256 file), check
 # the asset against it, and add the line here in a reviewed change to the Loom.
 v0.16.0 ontomark-x86_64-unknown-linux-gnu e6270b71f0109001badb480134fdff615530d359fcd9f15f070ba6d6527c30ed
+v0.17.2 ontomark-x86_64-unknown-linux-gnu 481a7f218067386a2be405c687410e92fa69031b01ab141cffebe9226fc122e5
