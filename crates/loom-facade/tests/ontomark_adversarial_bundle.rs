@@ -604,11 +604,11 @@ async fn a_planted_private_name_is_found_on_every_path_that_serves_it() {
     for bare in ["Hidden Prototype", "soundcheck", "AI"] {
         let served = served_after(|data| {
             let path = data.join("ontology.ttl");
-            let mut ttl = std::fs::read_to_string(&path).unwrap();
-            ttl.push_str(&format!(
+            let ttl = std::fs::read_to_string(&path).unwrap();
+            let label = format!(
                 "\n<{anchor}> <http://www.w3.org/2004/02/skos/core#altLabel> \"{bare}\" .\n"
-            ));
-            std::fs::write(&path, ttl).unwrap();
+            );
+            std::fs::write(&path, ttl + &label).unwrap();
         });
         let found = private_text(&every_read(&served).await);
         for route in ["/loom/sparql", "/sparql", "loom.sparql"] {
