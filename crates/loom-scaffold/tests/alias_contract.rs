@@ -1,7 +1,7 @@
 //! The scaffold-index alias contract, pinned against bytes the pinned ontomark
 //! release actually wrote.
 //!
-//! ontomark 0.16.0 lists a class's aliases under the key `al`, and
+//! ontomark lists a class's aliases under the key `al`, and
 //! `ontomark-compile` does not type it: it reaches the Loom through
 //! `ClassEntry::extensions`, where [`ALIAS_KEY`] reads it by name. The unit
 //! tests in `src/index.rs` build their indexes by hand with the same constant,
@@ -17,7 +17,7 @@ use loom_scaffold::index::{slugify, ScaffoldIndex, ALIAS_KEY};
 
 /// The release the fixture was produced by, which must be the CLI release the
 /// nightly falls back to (`deploy/ontomark-release.env`).
-const FIXTURE_RELEASE: &str = "v0.16.0";
+const FIXTURE_RELEASE: &str = "v0.17.2";
 
 fn manifest_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -45,7 +45,7 @@ fn pinned_cli_tag() -> String {
 }
 
 /// Aliases declared in ontomark's `conformance/fixtures/estate-small` at
-/// v0.16.0, by class slug: the producer's input, not its output.
+/// v0.17.2, by class slug: the producer's input, not its output.
 const DECLARED: &[(&str, &[&str])] = &[
     ("3-d-animation", &["3DAnimation"]),
     ("3-d-asset", &["3DAsset"]),
