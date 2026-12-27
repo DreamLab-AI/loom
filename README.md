@@ -4,31 +4,17 @@
 
 ### Corpus grounding behind a model-swappable serving interface
 
-**Retrieve a checked corpus slice, supply it to a model, and inspect which generation and serving policy were used.**
+**Rust 1.89** · **MIT OR Apache-2.0** · **OpenAI-compatible + MCP + Bounded SPARQL** · **Ontomark bundles**
 
-[Start](#quickstart) · [API](#use-the-serving-interface) · [Architecture](#how-it-works) · [Research](#what-the-measurements-establish) · [Status](#working-status) · [Docs](docs/README.md)
+[Quickstart](#quickstart) · [Serving API](#use-the-serving-interface) · [Architecture](#how-it-works) · [Measurements](#what-the-measurements-establish) · [VisionFlow](#where-it-sits-in-visionflow) · [Status](#working-status)
 
 </div>
 
-Loom is a Rust serving node for a published ontology generation. It provides bounded retrieval, read-only SPARQL, an agent tool interface and an OpenAI-compatible completion route. The model backend is configured by URL, independently of the corpus. A request can receive selected context, a canonical verbatim response, or a passthrough model response according to configuration and per-request options.
+Loom is a Rust serving node for a published [Ontomark](https://github.com/DreamLab-AI/ontomark) ontology generation. It provides budget-clamped lexical retrieval, alias lookup, read-only bounded SPARQL, a streamable HTTP MCP tool plane and an OpenAI-compatible `/v1/chat/completions` facade whose model backend is configured independently by URL.
 
-Use it to ground an assistant in a curated vocabulary, inspect relationships without a model, compare serving policies, or give a tool-using agent access to the same published generation. Formal checks concern the producer's supported logical profile; they do not establish that the corpus's assertions or a generated answer are factually correct.
-
-For private, replayable episode and dataset queries, see [grounded-task](tools/grounded-task/README.md).
-
-**Trace an answer back to the corpus.** Find a class by its title or an alias, inspect its neighbours with read-only SPARQL and replay the evidence for a private analysis against the same ontology generation. Query deadlines, concurrency limits and checks on query structure bound the work each request can consume.
-
-## Investigate an unexpected answer
-
-Suppose a model includes thermometers in a list of cameras. Keep the original question, generation identifier and serving policy. Use the [tool interface](#use-the-serving-interface) to resolve both classes, inspect their neighbours and look for a path between them.
-
-| What you find | What to do next |
-|---|---|
-| A parent link in the corpus supports the answer | Take the path and source notes to the author. Repeating the prompt will still retrieve the same premise. |
-| The graph looks right but the supplied context misses the class | Compare the selected slice with a direct lookup on the same generation. Check aliases and retrieval limits. |
-| The context contains the right distinction | Hold that context fixed while comparing model responses. Record whether the request used passthrough. |
-
-For a private analysis, keep the [grounded task](tools/grounded-task/README.md) inputs with the evidence. Replay checks what the run used. A reviewer still has to assess the premise.
+- **Inspectable grounding:** Every response reports the exact corpus generation, serving policy (full injection, scaled, canonical verbatim or explicit passthrough) and budget used.
+- **Replayable private tasks:** Use [grounded-task](tools/grounded-task/README.md) to run private episode and dataset queries grounded against a pinned ontology generation and replay their evidence.
+- **Model-swappable & bounded:** Query deadlines, concurrency caps and structure checks bound request cost regardless of which local or remote model sits behind `/v1/chat/completions`.
 
 ## Quickstart
 
@@ -130,29 +116,20 @@ See [confidence surfacing](docs/design/ADR-138-confidence-surfacing-contract.md)
 
 </details>
 
-### Jev option (opt-in typed decisions, off by default)
+<details>
+<summary><strong>Jev option (opt-in typed decisions, off by default)</strong></summary>
 
-An optional System One step (Choice / Score / Noul over `POST /v1/systemone`) beside the
-chat path. **With it off, or unavailable for any reason, the forwarded request and the
-response are byte-identical to the pre-change ones** (asserted against a Jev-off baseline in
-`crates/loom-facade/tests/jev_option.rs`). Status: *proposed research candidate; no measured
-uplift* — wiring and fallback tests do not show uplift.
+An optional TypeSafe System One step (`Choice` / `Score` / `Noul` over `POST /v1/systemone`) beside `/v1/chat/completions`, verified byte-identical when switched off (`crates/loom-facade/tests/jev_option.rs`). Enable with `LOOM_JEV=1` (local-only by default unless `LOOM_JEV_ALLOW_CLOUD=1`; hard 4 s timeout, no retries; see `crates/loom-facade/src/jev.rs`):
 
-| What leaves | Destination | Flag |
-|---|---|---|
-| The user question, and for each candidate record its slug, title and a ≤400-char definition excerpt; after generation, the served block and the answer text (each capped at 6,000 chars) | The endpoint resolved below, **local only by default** | `LOOM_JEV=1` (default off); nothing is built or sent otherwise |
+- **Gate (`LOOM_JEV_GATE`):** Classifies request grounding mode (`grounded_lookup | mixed_request | ordinary_passthrough | insufficient_evidence`) and can only withhold an engaged scaffold above `LOOM_JEV_GATE_MIN_CONFIDENCE`.
+- **Rank (`LOOM_JEV_RANK`):** Scores and reorders candidates while preserving deterministic budget and generation invariants.
+- **Support (`LOOM_JEV_SUPPORT`):** Post-generation annotation (`jev.support`) flagging potentially unsupported statements without altering the answer.
 
-Stages (each also switchable: `LOOM_JEV_GATE`, `LOOM_JEV_RANK`, `LOOM_JEV_SUPPORT`, on once `LOOM_JEV=1`):
-
-- **Gate** (LM-01-S1-01): Choice over `grounded_lookup | mixed_request | ordinary_passthrough | insufficient_evidence` plus a Noul "answerable". It can only *withhold* an already-engaged scaffold, and only when `LOOM_JEV_GATE_MIN_CONFIDENCE` is set (unset ⇒ the verdict is recorded in `jev.gate`, never acted on). It runs after retrieval, the generation guard and `loom_options.scaffold=false`, all of which keep precedence.
-- **Rank** (LM-02-S1-01): one Score per candidate record; the candidates are reordered and re-assembled through the same gate (`LexicalIndex::assemble`). Kept only if the granted budget, injection decision and generation are unchanged; retrieval and the budget stay deterministic. `LOOM_JEV_RANK_MIN_CONFIDENCE` (default 0, untuned).
-- **Support** (LM-02-S1-01): one Noul after generation, annotation only (`jev.support`: `supported_probability`, `flagged_unsupported` below `LOOM_JEV_SUPPORT_THRESHOLD`=0.5, `source_ids`). The answer is never altered. Verbatim-served answers are not checked.
-
-Endpoint resolution (first match wins): `LOOM_JEV_ENDPOINT` (+ `LOOM_JEV_MODEL`, `LOOM_JEV_KEY_ENV` = *name* of the env var holding a bearer token) → a loopback proxy named by `AGENTBOX_SYSTEM_ONE_PROXY=1`, `AGENTBOX_SYSTEM_ONE_ENDPOINT`/`_MODEL` (no `Authorization` header; the variables keep the name of the retired Agentbox runtime, which set them, and nothing on Stratum sets them, so set them yourself or use `LOOM_JEV_ENDPOINT`) → `https://api.typesafe.ai/v1/systemone` with `TYPESAFE_API_KEY`. Loom serves private corpus content, so a **non-local endpoint is refused** (loopback, private, `.local` and single-label hosts count as local; `LOOM_JEV_LOCAL=1` declares an explicit endpoint local; the proxy needs `AGENTBOX_SYSTEM_ONE_BACKEND_LOCAL=1`) unless `LOOM_JEV_ALLOW_CLOUD=1`. The public endpoint always needs `LOOM_JEV_ALLOW_CLOUD=1`.
-
-Fallback (one log line with the reason only, never request content): `flag-off`, `no-endpoint`, `non-local-refused`, `timeout` (hard deadline `LOOM_JEV_TIMEOUT_MS`, default 4000, no retries), `transport`, `http-<code>` (429/529 are not retried), `malformed` (bad body, missing answer IDs, Choice key outside the offered set), `low-confidence`, `invariant-broken` (rank only). Question sets are versioned (`loom.lm-01-s1-01.v1`, `loom.lm-02-s1-01.rank.v1`, `loom.lm-02-s1-01.support.v1`). See `crates/loom-facade/src/jev.rs`.
+</details>
 
 ## What the measurements establish
+
+![Model comparison across Loom grounding benchmarks](docs/research/evidence/model-comparison.png)
 
 Loom's experiments measure retrieval and answer behaviour on identified corpus snapshots. They support faithful delivery of curated facts under the tested policies; a headline recall gain does not by itself establish reasoning, precision, attribution accuracy or transfer to another corpus.
 
@@ -179,11 +156,12 @@ No live deployment, fresh full workspace test, recall benchmark or model-to-mode
 
 | Project | Relationship |
 |---|---|
-| [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) | Architecture, cross-estate compatibility and status |
-| [Ontomark](https://github.com/DreamLab-AI/ontomark) | Shared producer and typed bundle contracts |
-| [knowledgeGraph](https://github.com/DreamLab-AI/knowledgeGraph) | Public corpus distribution; its retained archive differs from current publication |
-| [Stratum](https://github.com/DreamLab-AI/stratum) | The agent runtime (replaced Agentbox in December 2026): its gateway gives members' agents the Loom's model route and `/mcp` corpus tools (`deploy/gcpu/loom-routes.toml` there) |
-| [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) | Knowledge application and governed write paths; independently loaded projections |
+| [VisionFlow](https://github.com/DreamLab-AI/VisionFlow) | Ecosystem canon, cross-estate compatibility and status |
+| [Ontomark](https://github.com/DreamLab-AI/ontomark) (`0.17.2`) | Shared compiler and typed bundle contracts (`deploy/ontomark-release.env` pins the fallback CLI release) |
+| [knowledgeGraph](https://github.com/DreamLab-AI/knowledgeGraph) | Public corpus distribution at [narrativegoldmine.com](https://narrativegoldmine.com/) |
+| [Stratum](https://github.com/DreamLab-AI/stratum) (`0.1.0-alpha.31`) | Sovereign agent runtime (replaced Agentbox in December 2026); exposes Loom's model route and `/mcp` tools to member workspaces (`deploy/gcpu/loom-routes.toml`) |
+| [VisionClaw](https://github.com/DreamLab-AI/VisionClaw) | Spatial knowledge application and governed corpus mutation paths |
+| [Codescape](https://github.com/DreamLab-AI/codescape) | Optional out-of-grammar voice-command fallback (`CODESCAPE_LOOM_URL`) |
 
 Loom assembles context. It does not grant an agent permission to change the ontology or sign a human decision, and it does not own every consumer's deployment.
 
