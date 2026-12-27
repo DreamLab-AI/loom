@@ -17,10 +17,12 @@
 //!
 //! * the served classes are exactly the contract's public classes;
 //! * no response carries a private page's IRI or any of its own content;
-//! * a private page's name is served only inside text the contract lists as
-//!   published as written, which the fixture's owner allows;
-//! * without that permission the pinned ontomark refuses the build, so the
-//!   Loom never gets such a generation;
+//! * a private page's name or slug is served only inside a sentence the contract
+//!   lists as published as written, or a public page's title;
+//! * without the owner's permission for a name the pinned ontomark refuses the
+//!   build. (A local preview, which skips that refusal, is marked
+//!   `"publishable": false`; the nightly never makes one, and nothing here holds
+//!   that the Loom refuses one installed by hand.)
 //! * `/health` reports the generation's ontology digest, and the served
 //!   ontology's `owl:versionIRI` agreeing with it.
 //!
@@ -168,6 +170,13 @@ fn build_fixture(repo: &Path, out: &Path) -> anyhow::Result<()> {
 
 /// Build the fixture with the pinned ontomark and serve its `data/`.
 fn served() -> Served {
+    served_after(|_| ())
+}
+
+/// [`served`], with `plant` applied to the built `data/` once its marker is
+/// checked and before the graph and the index are read: a leak the build would
+/// have had to make.
+fn served_after(plant: impl FnOnce(&Path)) -> Served {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     copy_tree(&bundle().join("vault"), &repo);
@@ -193,6 +202,7 @@ fn served() -> Served {
         bundle.identity().atomicity_verified,
         "the ontomark marker attests the served directory"
     );
+    plant(&data);
     let retriever = LexicalRetriever::load(Some(&config.index_path))
         .expect("scaffold index loads")
         .with_prose(loom_scaffold::prose::load_prose(Path::new(
@@ -294,22 +304,18 @@ fn scan(answers: &mut Vec<Answer>, route: String, body: Value) {
 /// Every read path, asked for every public and private name the fixture has.
 #[allow(clippy::too_many_lines)] // one flat list of requests reads best
 async fn every_read(served: &Served) -> Vec<Answer> {
-    let names = [
-        "Hidden Prototype",
-        "Private Diary",
-        "Held Scratch",
-        "Shadow Model",
-        "Tidewell",
-        "soundcheck",
-        "Old Prototype",
-        "Public Anchor",
-        "Carrier Synonym",
-        "Successor Name",
-        "Original Name",
-        "Adversarial Root",
-        "Visibility Split",
-        "Prototype",
-    ];
+    let mut names: Vec<String> = private_pages("names").into_iter().collect();
+    names.extend(
+        [
+            "Public Anchor",
+            "Carrier Synonym",
+            "Successor Name",
+            "Original Name",
+            "Adversarial Root",
+            "Prototype",
+        ]
+        .map(str::to_owned),
+    );
     let private_iris: Vec<String> = private_identities().into_iter().collect();
     let mut answers = Vec::new();
 
@@ -317,7 +323,7 @@ async fn every_read(served: &Served) -> Vec<Answer> {
         let (_, body) = call(served.router(), "GET", path, None).await;
         scan(&mut answers, path.to_owned(), body);
     }
-    for name in names {
+    for name in names.iter().map(String::as_str) {
         for path in ["/loom/scaffold", "/scaffold"] {
             let (_, body) = call(
                 served.router(),
@@ -541,6 +547,32 @@ async fn no_read_path_exports_a_private_identity() {
     }
 }
 
+/// Where an answer carries a private page's own content, or its name or slug
+/// outside the text the contract publishes as written.
+///
+/// Names are compared in their own letter case: ontomark only warns about
+/// another one.
+fn private_text(answers: &[Answer]) -> Vec<String> {
+    let contract = contract();
+    let mut allowed: Vec<String> = Vec::new();
+    for (list, field) in [("free_text", "text"), ("public_titles", "title")] {
+        for entry in contract[list].as_array().expect(list) {
+            allowed.push(entry[field].as_str().expect(field).to_owned());
+        }
+    }
+    allowed.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    let rest = |s: &str| {
+        allowed
+            .iter()
+            .fold(s.to_owned(), |s, text| s.replace(text.as_str(), "\u{0}"))
+    };
+    let mut names = private_pages("names");
+    names.extend(private_pages("slugs"));
+    let mut found = leaks(answers, &private_pages("content"));
+    found.extend(leaks_outside(answers, &names, rest));
+    found
+}
+
 /// Nothing a private page says of itself is served, and its name is served only
 /// where the contract says a public page's own text has it.
 #[tokio::test]
@@ -550,50 +582,58 @@ async fn no_read_path_exports_a_private_name() {
     assert!(status.available, "{:?}", status.error);
     assert_eq!(status.rejected_statements, 0, "nothing hides a name");
     let answers = every_read(&served).await;
-
-    let found = leaks(&answers, &private_pages("content"));
+    let found = private_text(&answers);
     assert!(
         found.is_empty(),
-        "a private page's content leaves the Loom:\n{}",
-        found.join("\n")
-    );
-
-    // What the contract publishes as written: whole sentences, whole field
-    // values and the titles of public pages.
-    let contract = contract();
-    let mut allowed: Vec<String> = Vec::new();
-    for (list, field) in [("free_text", "text"), ("public_titles", "title")] {
-        for entry in contract[list].as_array().expect(list) {
-            allowed.push(entry[field].as_str().expect(field).to_owned());
-        }
-    }
-    allowed.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    let whole: BTreeSet<String> = contract["identity_fields"]
-        .as_array()
-        .expect("identity_fields")
-        .iter()
-        .flat_map(|entry| strings(&entry["value"]))
-        .collect();
-    let rest = |s: &str| {
-        if whole.contains(s) {
-            return String::new();
-        }
-        allowed
-            .iter()
-            .fold(s.to_owned(), |s, text| s.replace(text.as_str(), "\u{0}"))
-    };
-    let names = private_pages("names");
-    let found = leaks_outside(&answers, &names, rest);
-    assert!(
-        found.is_empty(),
-        "private names leave the Loom outside the text that may hold them:\n{}",
+        "private names or content leave the Loom:\n{}",
         found.join("\n")
     );
     // The scan sees names at all: the allowed ones are served as written.
     assert!(
-        leaks(&answers, &names).contains(&"/loom/sparql: Hidden Prototype".to_owned()),
+        leaks(&answers, &private_pages("names"))
+            .contains(&"/loom/sparql: Hidden Prototype".to_owned()),
         "no answer holds an allowed name, so the scan above says nothing"
     );
+}
+
+/// The scan above finds a leak in each shape it could take: a bare label in the
+/// graph, a slug among an entry's relations, and a slug or a name in its text.
+#[tokio::test]
+async fn a_planted_private_name_is_found_on_every_path_that_serves_it() {
+    let anchor = "https://narrativegoldmine.com/class/public-anchor";
+    for bare in ["Hidden Prototype", "soundcheck", "AI"] {
+        let served = served_after(|data| {
+            let path = data.join("ontology.ttl");
+            let mut ttl = std::fs::read_to_string(&path).unwrap();
+            ttl.push_str(&format!(
+                "\n<{anchor}> <http://www.w3.org/2004/02/skos/core#altLabel> \"{bare}\" .\n"
+            ));
+            std::fs::write(&path, ttl).unwrap();
+        });
+        let found = private_text(&every_read(&served).await);
+        for route in ["/loom/sparql", "/sparql", "loom.sparql"] {
+            let leak = format!("{route}: {bare}");
+            assert!(found.contains(&leak), "{leak} is missed: {found:?}");
+        }
+    }
+
+    let served = served_after(|data| {
+        let path = data.join("scaffold-index.json");
+        let mut index: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let entry = &mut index["classes"]["public-anchor"];
+        assert!(entry.is_object(), "the index has the public anchor");
+        entry["rel"]["requires"] = json!(["private-diary"]);
+        let text = entry["d"].as_str().expect("a definition").to_owned();
+        entry["d"] = json!(format!("{text} See hidden-prototype and Held Scratch."));
+        std::fs::write(&path, index.to_string()).unwrap();
+    });
+    let found = private_text(&every_read(&served).await);
+    for needle in ["private-diary", "hidden-prototype", "Held Scratch"] {
+        assert!(
+            found.iter().any(|f| f.ends_with(&format!(": {needle}"))),
+            "{needle} is missed: {found:?}"
+        );
+    }
 }
 
 /// The permission is what publishes a name: without the owner's list the pinned

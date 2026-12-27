@@ -395,8 +395,9 @@ drift from what is tested.
 Today (pin `v0.17.2`) the test is active. Since 0.17 ontomark refuses to build a corpus whose public
 text holds the name of a private page, unless the corpus's owner allows that name in
 `ontology/allowed-private-names.yaml`; an allowed name is published as written. So the test holds
-three things over every read path: no private page's IRI, nothing of its own content, and its name
-only inside text the fixture's contract lists as published.
+three things over every read path it asks: no private page's IRI, nothing of its own content, and its
+name or slug only inside text the fixture's contract lists as published. A second test plants such
+leaks and holds that the scan finds them.
 `a_private_name_the_owner_does_not_allow_refuses_the_build` holds the refusal. The vendored fixture is
 the one in ontomark's tag `v0.17.2` (`SHA256SUMS` sha256 `d48640a9…9e56`, bundle contract 4).
 
