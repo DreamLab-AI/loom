@@ -22,7 +22,9 @@ agent runtime in December 2026). Agentbox published it only to its host's
 loopback, so the Docker name and loopback URL were never usable from the
 Profile A host. Where a `systemone` endpoint runs now is not recorded here.
 
-No cloud override is enabled. The intent gate remains annotation-only until a
+No cloud override is enabled. Both profiles do set `LOOM_JEV_LOCAL: "1"`, which
+declares any explicit `LOOM_JEV_ENDPOINT` local whatever its host; the limit is
+stated in [`jev-option.md`](jev-option.md). The intent gate remains annotation-only until a
 labelled evaluation establishes `LOOM_JEV_GATE_MIN_CONFIDENCE`; rank and support
 use their existing bounded behaviour. `LOOM_JEV=0` disables all three. These
 compose changes require service recreation; they do not modify a running node.
@@ -88,6 +90,7 @@ research/report.md, report-gemini-3.7-flash.md ... per-run uplift reports (froze
 ../bench/UPLIFT-BENCH-PROTOCOL.md ...... reproduce it (+ the WS-O multivariate fusion gate)
 ../.claude/evidence/ ................... per-expectation executed evidence
 ../.claude/evidence/AUDIT-gpt54.md ..... the gpt-5.4 adversarial audit + the five remediations
+../.claude/evidence/REVIEW-external-2026-12-28.md ... an external review read against the code: verdicts, no remediation
 ../tests/golden-python/ ................ frozen byte-parity goldens (the Rust port's oracle)
 ```
 

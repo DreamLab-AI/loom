@@ -733,6 +733,21 @@ Three layers, all under `cargo test --all-features` + `cargo clippy --all-target
     about 1 GB per second per query, the defaults (5 s, two slots) put the worst case near 10 GB;
     that is an estimate from the rows above, not a further measurement. Closing the gap needs a row or memory budget inside the
     evaluator, which oxigraph does not offer.
+
+    > **Erratum (2026-12-28), read at `c9613c1`, nothing run.** Three things the paragraph above
+    > leaves unsaid. (1) The 10 GB is both slots together, about 5 GB a query by the same
+    > estimate; it is not one query inside one 5 s deadline, and the one measured 10 GB was a
+    > single query given 10 s. (2) Nothing else caps it. Neither compose profile nor anything
+    > else under `deploy/` sets a container memory limit or a process limit, so on a node the
+    > bound is the host's memory, shared with whatever else runs there. A container memory limit
+    > would turn exhaustion of the host into a restart of the façade; it is a stopgap, not the
+    > child process. (3) Who can ask. `/loom/sparql`, `/sparql` (`loom-facade/src/routes/mod.rs:69-70`)
+    > and the `loom.sparql` tool all reach this evaluator. `LOOM_AUTH_TOKENS_FILE` is set in
+    > neither profile (commented out at `deploy/compose.profile-a.yml:39`), and
+    > [`auth-and-signed-attest.md`](../auth-and-signed-attest.md) says the routes are open without
+    > it: Profile A is on the host network with `:8084` forwarded to the LAN, Profile B publishes
+    > `8080`. The token middleware was not traced for this note. So on a node without caller
+    > tokens, the gap is open to every caller that can reach the port.
   - **Dependency change.** oxigraph 0.4.11 to 0.5.14 with default features off: the in-memory
     store only, so RocksDB and its C++ build leave the tree. `Cargo.lock` holds `sha1` at 0.11 to
     match the `sha2` and `md-5` that `spareval` resolves; a fresh resolve that mixes 0.10 and 0.11
@@ -976,6 +991,13 @@ Required (not CI-only) because the **email gateway binds `REASONER_BASE_URL=http
 
 > **Erratum B (2026-08-17) — the redb read-only-mount hazard.** Both profile blocks above mount the corpus `volumes: [ ./data:/app/data:ro ]` — correct for the JSON/TTL projections (the Loom only reads them) but a trap for `LOOM_HNSW_ARTIFACT` (`ontology-corpus.rvdb`). The `.rvdb` is a **redb** database, and redb **mutates the file on open** (lock page, WAL/commit bookkeeping) even for a read-only workload — so opening the artifact directly off a read-only bind mount fails at startup (redb cannot acquire its write lock), and a read-write bind mount would let the running node scribble into the shared generation and break byte-parity across A and B. The deploy layer resolves this at the entrypoint: it **copies `ontology-corpus.rvdb` from the read-only `./data` mount to a writable node-private path (`/run/loom/…`, tmpfs) with a sha256 verify against `.generation.json`**, and points `LOOM_HNSW_ARTIFACT` at the copy. The read-only mount stays the immutable source of truth; the mutable redb working file is a verified, per-node copy. (See `deploy/` for the entrypoint realisation — owned by the deploy layer, not this crate.)
 
+> **Erratum (2026-12-28), the image's identity, read at `c9613c1`, nothing built.** The image is not what the paragraph on `deploy/Dockerfile` above describes (it is a glibc build on `debian:bookworm-slim`, as the Dockerfile's own header says), and three things about it are not stated in this document.
+> - **It carries no source identity.** `deploy/Dockerfile.dockerignore` leaves `loom/.git` (`:28`) and all of `ruvector/` but the core crate (`:18`) out of the build context. `crates/loom-facade/build.rs:79-91` then finds no Git metadata and records `unknown` for both revisions, and `loom-facade --build-info` in the image prints `incomplete source identity` and exits non-zero (`src/main.rs:26-34`). The 2026-09-04 qualification below asks that build identity include the sibling checkout; in the image it includes neither checkout.
+> - **The source check is not part of building it.** `scripts/check-ruvector-source.sh` needs the sibling's Git metadata, so it cannot run inside the build, and `just docker-build` (`justfile:62-63`) does not run it first. CI runs it (`.github/workflows/rust-contracts.yml:39-41`), on the runner's checkout, not on the context an image is built from.
+> - **It is compiled by a different toolchain from the one CI tests.** The builder is `rust:1.97-bookworm` (`deploy/Dockerfile:39`) and `rust-toolchain.toml`, which pins `1.98.0`, is deleted before the build (`:106`). The dependency layer also ends in `|| true` (`:96`); the build at `:113` would still fail on a real error, so that one hides only a broken cache layer.
+>
+> A fix that fits what exists: pass both revisions into the build as arguments that `build.rs` prefers over reading `.git`, have `docker-build` depend on the source check, and assert `--build-info` in the smoke stage (the comment at `deploy/Dockerfile:110` that the binary ignores its arguments predates that flag). Not done here.
+
 **Obligation both profiles carry (ADR-137 consequence 3):** the mirrored generation — including the HNSW artifact — is promoted into **both** deployments under the ADR-136 D4 atomic discipline, and **generation parity across A and B is a CI/health assertion**: `/health.generation` must be byte-identical for the same `commitSha`. The `pg-write`/MCP path is build/off-turn only and never the query hot path, so an A instance cut off from the docker network still serves (the whole point of keeping A network-free).
 
 ---
@@ -992,6 +1014,8 @@ Matching the sibling repos' bar:
 6. **The recall-gate test (§8.4)** — runs against the `ontology-corpus` namespace; its verdict is the gate on flipping `LOOM_SEMANTIC_FALLBACK` default-on. Red ⇒ fallback stays off; the code still ships, the *default* does not change.
 7. Nix build (`flake.nix`) produces the static binary + the Profile A/B images.
 8. Generation-parity assertion across the two profile images (health-check in CI compose).
+
+> **Erratum (2026-12-28), what CI runs of this list, read at `c9613c1`.** The list is `just ci` (`justfile:56`: `fmt build test clippy deny`), not the workflow. `.github/workflows/rust-contracts.yml` runs the RuVector source check (`:39-41`), `cargo fmt --check` (`:47`), `cargo test --workspace --locked` on default features (`:53`) and gate 3 (`:57`), then the same three for `tools/grounded-task`. It does not run gate 1 (neither build, so nothing compiles the workspace with `--no-default-features`), it runs gate 2 without `--all-features` (Clippy type-checks the feature-gated code; its tests do not run), and it does not run gate 4: no step calls `cargo deny`, so `deny.toml` is enforced only where someone runs `just ci`. Gates 5, 6 and 8 are not in the workflow either, and gate 7 has no `flake.nix` to build (first erratum of this document). Of the gates in this list CI runs fewer than `just ci` (it adds the RuVector source check and the `tools/grounded-task` checks, which `just ci` does not run), and a change can merge green that `just ci` would refuse.
 
 ---
 
